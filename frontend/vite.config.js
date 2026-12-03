@@ -14,7 +14,7 @@ export default defineConfig({
     proxy: {
       '/api': {
         // Aseguramos que apunte exactamente a tu backend activo
-        target: 'http://127.0.0.1:8000', 
+        target: 'http://127.0.0.1:8001', 
         changeOrigin: true,
         // Comentamos esta línea para que NO borre la palabra /api
         // rewrite: path => path.replace(/^\/api/, ''),
