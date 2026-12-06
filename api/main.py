@@ -8,9 +8,30 @@ from fastapi.middleware.cors import CORSMiddleware
 from starlette.middleware.sessions import SessionMiddleware
 from pydantic import BaseModel, Field
 
+# La configuración se valida ANTES de importar el clasificador (que carga el
+# modelo al importarse): si falta el secreto, se falla de inmediato.
+from api.config import obtener_session_secret
+
+SESSION_SECRET = obtener_session_secret()
+
 from src.models.offendes_moderacion import analizar_comentario
 from api.moderation_store import moderation_store
 from api.moderation_service import evaluar_moderacion
+from api.incidentes_store import incidentes_store
+from api.rutas_apelaciones import router_usuario, router_moderador, router_proveedor
+from api.proveedor_llm import construir_cliente_desde_entorno
+from api.servicio_agente import instalar_servicio_agente
+
+# Agente de apelaciones: usa el clasificador original como herramienta
+# controlada. El cliente real de Anthropic está DESACTIVADO por defecto
+# (SOCIALTOX_ANTHROPIC_ENABLED); sin él el análisis responde 503. Crear el
+# cliente no realiza ninguna llamada de red.
+instalar_servicio_agente(
+    clasificador=analizar_comentario, cliente=construir_cliente_desde_entorno()
+)
+
+import logging
+logger = logging.getLogger(__name__)
 
 import json
 from pathlib import Path
@@ -59,13 +80,20 @@ app.add_middleware(
 
 app.add_middleware(
     SessionMiddleware,
-    secret_key=os.getenv(
-        "SOCIALTOX_SESSION_SECRET",
-        "clave-temporal-solo-para-desarrollo"
-    ),
+    # Secreto ya validado al inicio del módulo (sin valor por defecto).
+    secret_key=SESSION_SECRET,
     same_site="lax",
     https_only=False
 )
+
+
+# ==========================================
+# RUTAS DE APELACIONES (USUARIO Y MODERADOR)
+# ==========================================
+
+app.include_router(router_usuario)
+app.include_router(router_moderador)
+app.include_router(router_proveedor)
 
 
 # ==========================================
@@ -263,6 +291,21 @@ def analizar(
         session_id,
         resultado_modelo
     )
+
+    # Registrar el incidente (solo infracciones nuevas; sin logs
+    # con contenido del comentario). Un fallo aquí no debe romper
+    # la respuesta de moderación.
+    try:
+        incidentes_store.registrar(
+            session_id,
+            resultado_modelo,
+            resultado_moderacion
+        )
+    except Exception as error:
+        logger.error(
+            "No se pudo registrar el incidente (%s)",
+            type(error).__name__
+        )
 
     # ==========================================
     # REGISTRAR ESTADÍSTICAS EN VIVO
