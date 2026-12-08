@@ -86,6 +86,9 @@ class ErrorProveedor(Exception):
 class ClienteLLM(ABC):
     """Contrato que debe cumplir cualquier cliente (simulado o real)."""
 
+    # Etiqueta del proveedor para la auditoría (sin secretos).
+    proveedor = "no_identificado"
+
     def para_solicitud(self) -> "ClienteLLM":
         """Cliente para UNA solicitud HTTP (el servicio lo pide por solicitud).
 
@@ -121,6 +124,8 @@ class ClienteLLMSimulado(ClienteLLM):
     Registra copias profundas de cada llamada (``llamadas``) para que las
     pruebas puedan inspeccionar exactamente qué se enviaría a un modelo.
     """
+
+    proveedor = "simulado"
 
     def __init__(self, guion: Sequence[PasoGuion]) -> None:
         self._guion = list(guion)

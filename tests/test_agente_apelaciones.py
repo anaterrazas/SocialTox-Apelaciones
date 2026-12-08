@@ -77,7 +77,12 @@ EVID_APELACION = {"observacion": "obs_1", "campo": "estado", "valor": "PENDIENTE
 EVID_INCIDENTE = {"observacion": "obs_2", "campo": "categoria", "valor": "OFG"}
 EVID_REEVAL = {"observacion": "obs_3", "campo": "categoria_reevaluada", "valor": "OFG"}
 # Primer turno estándar: obs_1 apelación, obs_2 incidente, obs_3 reevaluación.
-TODAS = [(n, {}) for n in ("obtener_apelacion", "obtener_incidente", "reevaluar_comentario")]
+# El caso de prueba (2.ª infracción, 5 min frente a 1 min de la política) exige
+# también historial y política (investigación condicional, Etapa 3A). Van al
+# final para conservar obs_1..obs_3.
+MINIMAS = [(n, {}) for n in ("obtener_apelacion", "obtener_incidente", "reevaluar_comentario")]
+CONDICIONALES = [(n, {}) for n in ("obtener_historial_sesion", "consultar_politica_sancion")]
+TODAS = MINIMAS + CONDICIONALES
 
 
 def recomendacion(rec="APROBAR", **kw):
@@ -122,25 +127,27 @@ class ClasificadorDoble:
 class Mundo:
     """Stores de moderación con una apelación PENDIENTE + AnalisisStore."""
 
-    def __init__(self, comentario="comentario ofensivo", extra_incidentes=0, **kw_store):
+    def __init__(self, comentario="comentario ofensivo", extra_incidentes=0, *,
+                 numero=2, minutos=5, tipo="DIRECTA", motivo="Creo que fue un error",
+                 **kw_store):
         self.reloj = Reloj()
         self.ms = ModerationStore()
         self.inc = IncidentesStore()
         self.ap = ApelacionesStore(self.ms, self.inc)
         self.clasif = ClasificadorDoble()
         self.proveedor_llamadas = 0
-        fin = self.ms.aplicar_restriccion(SESION, 5)
-        self.ms.registrar_infraccion(SESION)
-        self.ms.registrar_infraccion(SESION)
+        fin = self.ms.aplicar_restriccion(SESION, minutos)
+        for _ in range(numero):
+            self.ms.registrar_infraccion(SESION)
         incidente = self.inc.registrar(
             SESION,
             {"comentario": comentario, "categoria_predicha": "OFG",
              "probabilidades": {"NO": 0.03, "NOE": 0.03, "OFG": 0.91, "OFP": 0.03},
              "margen": 0.88},
-            {"infracciones": 2, "estado": "RESTRINGIDO", "duracion_minutos": 5,
-             "fecha_fin": fin.isoformat(), "tipo_infraccion": "DIRECTA"},
+            {"infracciones": numero, "estado": "RESTRINGIDO", "duracion_minutos": minutos,
+             "fecha_fin": fin.isoformat(), "tipo_infraccion": tipo},
         )
-        self.apelacion = self.ap.crear(SESION, incidente.id, "Creo que fue un error")
+        self.apelacion = self.ap.crear(SESION, incidente.id, motivo)
         for _ in range(extra_incidentes):  # desplazan el incidente apelado
             self.inc.registrar(
                 SESION,
@@ -204,7 +211,7 @@ class TestRecomendaciones(Base):
         self.assertTrue(res["limitaciones"])
         self.assertIs(res["requiere_decision_humana"], True)
         self.assertEqual(res["metadatos"]["iteraciones"], 2)
-        self.assertEqual(res["metadatos"]["llamadas_herramientas"], 3)
+        self.assertEqual(res["metadatos"]["llamadas_herramientas"], 5)  # 3 mínimas + 2 condicionales
         self.assertEqual(mundo.cliente.numero_llamadas, 2)
 
     def test_rechazar(self):
@@ -289,13 +296,15 @@ class TestUsoDeHerramientas(Base):
         asistente = mensajes[1]["content"]
         self.assertEqual(
             [b["name"] for b in asistente],
-            ["obtener_apelacion", "obtener_incidente", "reevaluar_comentario"],
+            ["obtener_apelacion", "obtener_incidente", "reevaluar_comentario",
+             "obtener_historial_sesion", "consultar_politica_sancion"],
         )
         resultados = mensajes[2]["content"]
-        self.assertEqual([b["tool_use_id"] for b in resultados], ["toolu_1", "toolu_2", "toolu_3"])
+        self.assertEqual([b["tool_use_id"] for b in resultados],
+                         ["toolu_1", "toolu_2", "toolu_3", "toolu_4", "toolu_5"])
         self.assertEqual(
             [f'<observacion id="obs_{n}"' in b["content"] for n, b in enumerate(resultados, 1)],
-            [True, True, True],
+            [True] * 5,
         )
         for bloque in resultados:
             self.assertFalse(bloque["is_error"])
@@ -318,7 +327,7 @@ class TestUsoDeHerramientas(Base):
         self.assertEqual(r.estado, COMPLETADO)
         self.assertEqual(mundo.clasif.llamadas, ["comentario ofensivo"] * 2)
         traza = descongelar(r.resultado)["metadatos"]["traza_herramientas"]
-        self.assertEqual(len(traza), 7)
+        self.assertEqual(len(traza), 9)  # 5 + 4
         self.assertTrue(all(t["error"] is False for t in traza))
         self.assertEqual({t["herramienta"] for t in traza} <= set(NOMBRES_PERMITIDOS), True)
 
@@ -367,12 +376,17 @@ class TestUsoDeHerramientas(Base):
         guion = [respuesta_con_herramientas(("inventada", {})) for _ in range(6)]
         mundo, _, r = self.correr(guion, ConfigAgente(max_errores_herramienta=2))
         self.assertFallo(r, CODIGO_USO_INDEBIDO)
-        self.assertEqual(mundo.cliente.numero_llamadas, 3)  # al tercer error se corta
+        # Turno 1 exento; el 3.er error tras la retroalimentación (turno 4) corta.
+        self.assertEqual(mundo.cliente.numero_llamadas, 4)
 
     def test_tolerancia_cero_a_usos_indebidos(self):
-        guion = [respuesta_con_herramientas(("inventada", {}))]
-        _, _, r = self.correr(guion, ConfigAgente(max_errores_herramienta=0))
+        # Con M=0, el primer turno con errores (sin retroalimentación previa)
+        # sigue exento; el primer error tras recibirla termina el análisis.
+        guion = [respuesta_con_herramientas(("inventada", {})),
+                 respuesta_con_herramientas(("inventada", {}), prefijo="b")]
+        mundo, _, r = self.correr(guion, ConfigAgente(max_errores_herramienta=0))
         self.assertFallo(r, CODIGO_USO_INDEBIDO)
+        self.assertEqual(mundo.cliente.numero_llamadas, 2)
 
     def test_el_texto_intermedio_se_descarta(self):
         guion = [
@@ -879,7 +893,11 @@ class TestPrivacidad(Base):
         )
         self.assertEqual(
             set(r.resultado["metadatos"]),
-            {"esquema", "ruta", "iteraciones", "llamadas_herramientas", "traza_herramientas"},
+            {"esquema", "ruta", "iteraciones", "llamadas_herramientas", "traza_herramientas",
+             # Etapa 3A (aditivos, calculados por el servidor):
+             "herramientas_consultadas", "herramientas_no_consultadas",
+             "herramientas_requeridas", "herramientas_requeridas_faltantes",
+             "recordatorio_servidor", "recomendacion_propuesta_modelo"},
         )
         with self.assertRaises(TypeError):
             r.resultado["recomendacion"] = "RECHAZAR"
@@ -1319,13 +1337,13 @@ class TestEvidenciasVerificables(Base):
 
     def test_9_las_llamadas_fallidas_no_generan_observaciones_citables(self):
         turnos = [respuesta_con_herramientas(("inventada", {})), respuesta_con_herramientas(*TODAS, prefijo="b")]
-        # Los ids se asignan solo a observaciones exitosas: obs_1..obs_3.
+        # Los ids se asignan solo a observaciones exitosas: obs_1..obs_5.
         mundo, _, r = self.con_evidencias([EVID_APELACION, EVID_INCIDENTE, EVID_REEVAL], turnos=turnos)
         self.assertEqual(r.estado, COMPLETADO)
         traza = descongelar(r.resultado)["metadatos"]["traza_herramientas"]
-        self.assertEqual([t["observacion"] for t in traza], [None, "obs_1", "obs_2", "obs_3"])
+        self.assertEqual([t["observacion"] for t in traza], [None, "obs_1", "obs_2", "obs_3", "obs_4", "obs_5"])
         # Citar un id posterior (que correspondería a una llamada fallida) se rechaza.
-        _, _, r2 = self.con_evidencias([EVID_REEVAL, ev("obs_4", "estado", "PENDIENTE")], turnos=turnos)
+        _, _, r2 = self.con_evidencias([EVID_REEVAL, ev("obs_6", "estado", "PENDIENTE")], turnos=turnos)
         self.assertFallo(r2, CODIGO_EVIDENCIA_NO_VERIFICABLE)
 
     def test_10_datos_que_no_corresponden_a_la_observacion_se_rechazan(self):
@@ -1389,7 +1407,9 @@ class TestEvidenciasVerificables(Base):
         _, _, r = self.con_evidencias([EVID_APELACION, EVID_INCIDENTE, EVID_REEVAL], mundo=mundo)
         res = descongelar(r.resultado)
         origen = {t["observacion"]: t["herramienta"] for t in res["metadatos"]["traza_herramientas"] if t["observacion"]}
-        self.assertEqual(origen, {"obs_1": "obtener_apelacion", "obs_2": "obtener_incidente", "obs_3": "reevaluar_comentario"})
+        self.assertEqual(origen, {"obs_1": "obtener_apelacion", "obs_2": "obtener_incidente",
+                                  "obs_3": "reevaluar_comentario", "obs_4": "obtener_historial_sesion",
+                                  "obs_5": "consultar_politica_sancion"})
         for e in res["evidencias"]:
             self.assertEqual(set(e), {"observacion", "herramienta", "campo", "valor"})
             self.assertEqual(e["herramienta"], origen[e["observacion"]])
@@ -1399,7 +1419,8 @@ class TestEvidenciasVerificables(Base):
     def test_los_ids_de_observacion_los_genera_el_servidor_y_no_son_sensibles(self):
         mundo, _, r = self.con_evidencias([EVID_APELACION, EVID_INCIDENTE, EVID_REEVAL])
         enviado = json.dumps(mundo.cliente.llamadas)
-        self.assertEqual(sorted(set(re.findall(r'id=\\"(obs_\d+)\\"', enviado))), ["obs_1", "obs_2", "obs_3"])
+        self.assertEqual(sorted(set(re.findall(r'id=\\"(obs_\d+)\\"', enviado))),
+                         ["obs_1", "obs_2", "obs_3", "obs_4", "obs_5"])
         for prohibido in (SESION, mundo.apelacion_id, r.analisis.id):
             self.assertNotIn(prohibido, enviado)
 
@@ -1535,6 +1556,850 @@ class TestHookDeTriaje(Base):
         self.assertEqual(ir().ejecucion.resultado["metadatos"]["ruta"], {"accion": "ANALIZAR", "triaje_con_modelo": True})
         mundo, _, ir = self.atender("", guion_basico(), None)
         self.assertEqual(ir().ejecucion.resultado["metadatos"]["ruta"], {"accion": "ANALIZAR", "triaje_con_modelo": False})
+
+
+# ======================================================================
+# Etapa 3A: trazabilidad de errores, investigación condicional y metadatos
+# ======================================================================
+from api.agente.fuente_apelacion import (  # noqa: E402
+    MOTIVO_APELACION_HISTORIAL,
+    MOTIVO_COHERENCIA_DESCONOCIDA,
+    MOTIVO_COHERENCIA_FALSA,
+    MOTIVO_NUMERO_INFRACCION,
+    MOTIVO_REINCIDENCIA,
+    motivo_cuestiona_historial,
+)
+from api.agente.herramientas import (  # noqa: E402
+    ERROR_ARGUMENTOS_NO_ADMITIDOS,
+    ERROR_EJECUCION,
+    ERROR_HERRAMIENTA_DESCONOCIDA,
+)
+
+HISTORIAL = ("obtener_historial_sesion", {})
+# Evidencias cuando obtener_apelacion se obtiene en 2.º lugar (obs_3).
+EVID_INC_1 = {"observacion": "obs_1", "campo": "categoria", "valor": "OFG"}
+EVID_REEVAL_2 = {"observacion": "obs_2", "campo": "categoria_reevaluada", "valor": "OFG"}
+EVID_APEL_3 = {"observacion": "obs_3", "campo": "estado", "valor": "PENDIENTE"}
+POLITICA = ("consultar_politica_sancion", {})
+
+
+def meta(r):
+    return descongelar(r.resultado)["metadatos"]
+
+
+class TestTrazabilidadDeErrores(Base):
+    def test_1_argumentos_en_obtener_apelacion_y_recuperacion_con_objeto_vacio(self):
+        secreto = "VALOR-PRIVADO-123"
+        guion = [
+            respuesta_con_herramientas(
+                ("obtener_apelacion", {"apelacion_id": secreto}),
+                ("obtener_incidente", {}), ("reevaluar_comentario", {}),
+            ),
+            respuesta_con_herramientas(("obtener_apelacion", {}), HISTORIAL, POLITICA, prefijo="b"),
+            respuesta_final(recomendacion(
+                "RECHAZAR",
+                evidencias=[EVID_APEL_3, EVID_INC_1, EVID_REEVAL_2],
+            )),
+        ]
+        mundo, _, r = self.correr(guion)
+        self.assertEqual(r.estado, COMPLETADO)
+        res = descongelar(r.resultado)
+        self.assertEqual(res["recomendacion"], "RECHAZAR")
+        traza = res["metadatos"]["traza_herramientas"]
+        self.assertEqual(traza[0]["herramienta"], "obtener_apelacion")
+        self.assertTrue(traza[0]["error"])
+        self.assertEqual(traza[0]["codigo_error"], ERROR_ARGUMENTOS_NO_ADMITIDOS)
+        self.assertEqual(traza[0]["argumentos_rechazados"], ["apelacion_id"])
+        self.assertIsNone(traza[0]["observacion"])
+        self.assertEqual(traza[3], {"iteracion": 2, "herramienta": "obtener_apelacion", "error": False,
+                                    "observacion": "obs_3", "codigo_error": None,
+                                    "argumentos_rechazados": [], "argumentos_descartados": 0})
+        # El valor del argumento nunca se guarda; el modelo recibió un error claro.
+        self.assertNotIn(secreto, json.dumps(res))
+        observacion = mundo.cliente.llamadas[1]["mensajes"][2]["content"][0]
+        self.assertTrue(observacion["is_error"])
+        self.assertIn("no admite argumentos", observacion["content"])
+        self.assertIn("{}", observacion["content"])
+        self.assertNotIn(secreto, observacion["content"])
+
+    def test_nombres_de_argumentos_raros_no_llegan_a_la_traza(self):
+        entrada = {"a b": 1, "x" * 80: 2, "ok_1": 3, "Ñ": 4, "<script>": 5}
+        guion = [
+            respuesta_con_herramientas(("obtener_apelacion", entrada)),
+            respuesta_final({"recomendacion": "INSUFICIENTE", "fundamentos": "No pude consultar el caso.",
+                             "evidencias": [], "limitaciones": ["Consulta rechazada."]}),
+        ]
+        _, _, r = self.correr(guion)
+        self.assertEqual(meta(r)["traza_herramientas"][0]["argumentos_rechazados"], ["ok_1"])
+
+    def test_codigos_de_herramienta_desconocida_y_error_de_ejecucion(self):
+        mundo = Mundo()
+        mundo.inc._por_sesion.clear()  # el incidente ya no está: no hay comentario
+        guion = [
+            respuesta_con_herramientas(("aprobar_apelacion", {}), ("reevaluar_comentario", {})),
+            respuesta_final({"recomendacion": "INSUFICIENTE", "fundamentos": "Faltan datos del caso.",
+                             "evidencias": [], "limitaciones": ["Incidente no disponible."]}),
+        ]
+        _, _, r = self.correr(guion, mundo=mundo)
+        traza = meta(r)["traza_herramientas"]
+        self.assertEqual([(t["herramienta"], t["codigo_error"]) for t in traza],
+                         [("desconocida", ERROR_HERRAMIENTA_DESCONOCIDA),
+                          ("reevaluar_comentario", ERROR_EJECUCION)])
+
+    def test_2_dos_errores_y_luego_exito(self):
+        guion = [
+            respuesta_con_herramientas(("obtener_apelacion", {"id": "x"}), ("inventada", {})),
+            respuesta_con_herramientas(*TODAS, prefijo="b"),
+            respuesta_final(recomendacion("APROBAR")),
+        ]
+        _, _, r = self.correr(guion, ConfigAgente(max_errores_herramienta=2))
+        self.assertEqual(r.estado, COMPLETADO)
+        traza = meta(r)["traza_herramientas"]
+        self.assertEqual([t["codigo_error"] for t in traza[:2]],
+                         [ERROR_ARGUMENTOS_NO_ADMITIDOS, ERROR_HERRAMIENTA_DESCONOCIDA])
+        self.assertEqual(sum(t["error"] for t in traza), 2)
+
+    def test_3_tres_errores_tras_la_retroalimentacion_producen_fallido(self):
+        # Turno 1 exento; turnos 2, 3 y 4 suman 3 > 2 errores tras el aviso.
+        guion = [
+            respuesta_con_herramientas(("obtener_apelacion", {"id": "x"})),
+            respuesta_con_herramientas(("obtener_incidente", {"id": "y"}), prefijo="b"),
+            respuesta_con_herramientas(("inventada", {}), prefijo="c"),
+            respuesta_con_herramientas(("inventada", {}), prefijo="d"),
+            respuesta_final(recomendacion("APROBAR")),
+        ]
+        mundo, _, r = self.correr(guion, ConfigAgente(max_errores_herramienta=2))
+        self.assertFallo(r, CODIGO_USO_INDEBIDO)
+        self.assertEqual(mundo.cliente.numero_llamadas, 4)
+        self.assertEqual(mundo.ap._por_id[mundo.apelacion_id].estado, "PENDIENTE")
+
+
+class TestInvestigacionCondicional(Base):
+    def requisitos(self, mundo):
+        return dict(mundo.proveedor().requisitos_investigacion())
+
+    def test_4_numero_infraccion_2_o_mas_requiere_historial(self):
+        for numero in (2, 3, 5):
+            r = self.requisitos(Mundo(numero=numero, minutos=1))
+            self.assertIn(MOTIVO_NUMERO_INFRACCION, r["obtener_historial_sesion"], numero)
+        # 1.ª infracción (solo posible en datos de prueba): no exige historial por número.
+        self.assertNotIn("obtener_historial_sesion", self.requisitos(Mundo(numero=1, minutos=5)))
+
+    def test_5_por_reincidencia_requiere_historial(self):
+        r = self.requisitos(Mundo(numero=1, minutos=5, tipo="POR_REINCIDENCIA"))
+        self.assertEqual(r["obtener_historial_sesion"], (MOTIVO_REINCIDENCIA,))
+
+    def test_6_motivo_que_cuestiona_el_historial(self):
+        for motivo in ("Es mi primera vez, nunca he insultado a nadie",
+                       "No tengo infracciones anteriores", "Revisen mi historial",
+                       "es la ÚNICA VEZ que pasa", "Sin antecedentes previos"):
+            r = self.requisitos(Mundo(numero=1, minutos=5, motivo=motivo))
+            self.assertEqual(r.get("obtener_historial_sesion"), (MOTIVO_APELACION_HISTORIAL,), motivo)
+        for motivo in ("Creo que fue un error", "Era una broma entre amigos", "El clasificador se equivocó"):
+            self.assertFalse(motivo_cuestiona_historial(motivo), motivo)
+
+    def test_7_coherencia_falsa_requiere_politica(self):
+        r = self.requisitos(Mundo(numero=2, minutos=5))  # 5 min frente a 1 min de la política
+        self.assertEqual(r["consultar_politica_sancion"], (MOTIVO_COHERENCIA_FALSA,))
+
+    def test_8_coherencia_verdadera_no_exige_politica(self):
+        mundo = Mundo(numero=2, minutos=1)  # 1 min = política de la 2.ª infracción
+        self.assertNotIn("consultar_politica_sancion", self.requisitos(mundo))
+        guion = [respuesta_con_herramientas(*MINIMAS, HISTORIAL), respuesta_final(recomendacion("RECHAZAR"))]
+        _, _, r = self.correr(guion, mundo=mundo)
+        self.assertEqual(descongelar(r.resultado)["recomendacion"], "RECHAZAR")
+        m = meta(r)
+        self.assertFalse(m["recordatorio_servidor"])
+        self.assertEqual(m["herramientas_requeridas_faltantes"], [])
+        self.assertIn("consultar_politica_sancion", m["herramientas_no_consultadas"])
+
+    def test_coherencia_desconocida_requiere_politica(self):
+        mundo = Mundo()
+        fuente = mundo.proveedor()
+        fuente._incidente = fuente._incidente.model_copy(update={"coherente_con_politica": None})
+        self.assertEqual(dict(fuente.requisitos_investigacion())["consultar_politica_sancion"],
+                         (MOTIVO_COHERENCIA_DESCONOCIDA,))
+
+    def test_sin_incidente_disponible_no_se_exige_nada_adicional(self):
+        mundo = Mundo()
+        mundo.inc._por_sesion.clear()
+        self.assertEqual(self.requisitos(mundo), {})
+
+    def test_9_finalizacion_prematura_recibe_un_unico_recordatorio(self):
+        guion = [
+            respuesta_con_herramientas(*MINIMAS),
+            respuesta_final(recomendacion("RECHAZAR")),          # falta historial y política
+            respuesta_con_herramientas(HISTORIAL, POLITICA, prefijo="b"),
+            respuesta_final(recomendacion("RECHAZAR")),
+        ]
+        mundo, _, r = self.correr(guion)
+        self.assertEqual(r.estado, COMPLETADO)
+        res = descongelar(r.resultado)
+        self.assertEqual(res["recomendacion"], "RECHAZAR")
+        self.assertTrue(res["metadatos"]["recordatorio_servidor"])
+        self.assertEqual(res["metadatos"]["herramientas_requeridas_faltantes"], [])
+        self.assertIsNone(res["metadatos"]["recomendacion_propuesta_modelo"])
+        # El recordatorio es un mensaje fijo del servidor, sin datos del caso.
+        recordatorio = mundo.cliente.llamadas[2]["mensajes"][-1]
+        self.assertEqual(recordatorio["role"], "user")
+        self.assertIn("RECORDATORIO DEL SERVIDOR", recordatorio["content"])
+        self.assertIn("obtener_historial_sesion", recordatorio["content"])
+        self.assertIn("consultar_politica_sancion", recordatorio["content"])
+        for prohibido in ("comentario ofensivo", "Creo que fue un error", SESION):
+            self.assertNotIn(prohibido, recordatorio["content"])
+
+    def test_10_sin_completar_tras_el_recordatorio_el_resultado_es_insuficiente(self):
+        guion = [
+            respuesta_con_herramientas(*MINIMAS),
+            respuesta_final(recomendacion("RECHAZAR")),
+            respuesta_final(recomendacion("RECHAZAR")),  # ignora el recordatorio
+            respuesta_final(recomendacion("RECHAZAR")),  # nunca se pide: un solo recordatorio
+        ]
+        mundo, _, r = self.correr(guion)
+        self.assertEqual(r.estado, COMPLETADO)  # no es un fallo técnico
+        self.assertEqual(mundo.cliente.numero_llamadas, 3)
+        res = descongelar(r.resultado)
+        self.assertEqual(res["recomendacion"], "INSUFICIENTE")
+        self.assertEqual(res["metadatos"]["recomendacion_propuesta_modelo"], "RECHAZAR")
+        self.assertTrue(res["metadatos"]["recordatorio_servidor"])
+        self.assertEqual(sorted(res["metadatos"]["herramientas_requeridas_faltantes"]),
+                         ["consultar_politica_sancion", "obtener_historial_sesion"])
+        self.assertTrue(any("Investigación incompleta" in l for l in res["limitaciones"]))
+        self.assertNotIn("desproporcionada", res["fundamentos"])  # no se respalda el argumento
+        self.assertIs(res["requiere_decision_humana"], True)
+
+    def test_sin_iteraciones_libres_no_hay_recordatorio_y_es_insuficiente(self):
+        guion = [respuesta_con_herramientas(*MINIMAS), respuesta_final(recomendacion("APROBAR"))]
+        mundo, _, r = self.correr(guion, ConfigAgente(max_iteraciones=2))
+        self.assertEqual(mundo.cliente.numero_llamadas, 2)
+        res = descongelar(r.resultado)
+        self.assertEqual(res["recomendacion"], "INSUFICIENTE")
+        self.assertFalse(res["metadatos"]["recordatorio_servidor"])
+
+    def test_insuficiente_del_modelo_no_genera_recordatorio(self):
+        guion = [
+            respuesta_con_herramientas(*MINIMAS),
+            respuesta_final({"recomendacion": "INSUFICIENTE", "fundamentos": "Faltan datos para decidir.",
+                             "evidencias": [], "limitaciones": ["Sin historial."]}),
+        ]
+        mundo, _, r = self.correr(guion)
+        self.assertEqual(mundo.cliente.numero_llamadas, 2)
+        self.assertFalse(meta(r)["recordatorio_servidor"])
+        self.assertIsNone(meta(r)["recomendacion_propuesta_modelo"])
+
+    def test_los_fallos_existentes_no_se_convierten_en_recordatorio(self):
+        # Sin el clasificador: sigue siendo RECOMENDACION_SIN_EVIDENCIA, sin recordatorio.
+        guion = [respuesta_con_herramientas(("obtener_apelacion", {}), ("obtener_incidente", {})),
+                 respuesta_final(recomendacion("APROBAR", evidencias=[EVID_APELACION]))]
+        mundo, _, r = self.correr(guion)
+        self.assertFallo(r, CODIGO_SIN_EVIDENCIA)
+        self.assertEqual(mundo.cliente.numero_llamadas, 2)
+
+    def test_el_recordatorio_respeta_el_limite_de_llamadas(self):
+        # 3.A.1: con 1 llamada libre y 2 pendientes no se envía el recordatorio
+        # (antes terminaba en FALLIDO/LIMITE_LLAMADAS): resultado INSUFICIENTE.
+        guion = [
+            respuesta_con_herramientas(*MINIMAS),
+            respuesta_final(recomendacion("RECHAZAR")),
+            respuesta_con_herramientas(HISTORIAL, POLITICA, prefijo="b"),
+            respuesta_final(recomendacion("RECHAZAR")),
+        ]
+        mundo, _, r = self.correr(guion, ConfigAgente(max_llamadas_herramientas=4))
+        self.assertEqual(r.estado, COMPLETADO)
+        self.assertEqual(mundo.cliente.numero_llamadas, 2)
+        self.assertEqual(descongelar(r.resultado)["recomendacion"], "INSUFICIENTE")
+        self.assertFalse(meta(r)["recordatorio_servidor"])
+
+
+class TestMetadatosDelServidor(Base):
+    def test_11_herramientas_consultadas_pendientes_y_requeridas(self):
+        evid = [EVID_APEL_3, EVID_INC_1, EVID_REEVAL_2]
+        guion = [
+            respuesta_con_herramientas(("obtener_apelacion", {"x": 1}), *MINIMAS[1:]),
+            respuesta_con_herramientas(("obtener_apelacion", {}), HISTORIAL, prefijo="b"),
+            respuesta_final(recomendacion("RECHAZAR", evidencias=evid)),  # falta la política
+            respuesta_final(recomendacion("RECHAZAR", evidencias=evid)),  # ignora el recordatorio
+        ]
+        _, _, r = self.correr(guion)
+        m = meta(r)
+        self.assertEqual(descongelar(r.resultado)["recomendacion"], "INSUFICIENTE")
+        # El primer obtener_apelacion falló: solo cuenta la consulta correcta posterior.
+        self.assertEqual(set(m["herramientas_consultadas"]),
+                         {"obtener_apelacion", "obtener_incidente", "reevaluar_comentario",
+                          "obtener_historial_sesion"})
+        self.assertEqual(set(m["herramientas_no_consultadas"]),
+                         {"consultar_politica_sancion", "obtener_clasificacion_original"})
+        self.assertEqual(set(m["herramientas_consultadas"]) | set(m["herramientas_no_consultadas"]),
+                         set(NOMBRES_PERMITIDOS))
+        self.assertEqual(m["herramientas_requeridas"]["obtener_apelacion"], ["OBLIGATORIA_PARA_DECIDIR"])
+        self.assertEqual(m["herramientas_requeridas"]["obtener_historial_sesion"], [MOTIVO_NUMERO_INFRACCION])
+        self.assertEqual(m["herramientas_requeridas"]["consultar_politica_sancion"], [MOTIVO_COHERENCIA_FALSA])
+        self.assertNotIn("obtener_clasificacion_original", m["herramientas_requeridas"])  # opcional
+        self.assertEqual(m["herramientas_requeridas_faltantes"], ["consultar_politica_sancion"])
+        self.assertTrue(m["recordatorio_servidor"])
+        self.assertEqual(m["recomendacion_propuesta_modelo"], "RECHAZAR")
+
+    def test_los_metadatos_no_dependen_de_lo_que_diga_el_modelo(self):
+        guion = [
+            respuesta_con_herramientas(*TODAS),
+            respuesta_final(recomendacion("APROBAR", limitaciones=[
+                "Consulté todas las herramientas, incluida obtener_clasificacion_original."])),
+        ]
+        _, _, r = self.correr(guion)
+        m = meta(r)
+        self.assertNotIn("obtener_clasificacion_original", m["herramientas_consultadas"])
+        self.assertEqual(m["herramientas_no_consultadas"], ["obtener_clasificacion_original"])
+        self.assertEqual(m["herramientas_requeridas_faltantes"], [])
+
+    def test_12_la_decision_sigue_siendo_humana_y_sin_operaciones_administrativas(self):
+        mundo = Mundo()
+        antes = mundo.estado_stores()
+        guion = [
+            respuesta_con_herramientas(*MINIMAS, ("aprobar_apelacion", {}), ("levantar_restriccion", {})),
+            respuesta_final(recomendacion("APROBAR")),
+            respuesta_con_herramientas(HISTORIAL, POLITICA, prefijo="b"),
+            respuesta_final(recomendacion("APROBAR")),
+        ]
+        _, _, r = self.correr(guion, mundo=mundo)
+        res = descongelar(r.resultado)
+        self.assertEqual(res["recomendacion"], "APROBAR")
+        self.assertIs(res["requiere_decision_humana"], True)
+        self.assertEqual(mundo.estado_stores(), antes)
+        self.assertEqual(mundo.ap._por_id[mundo.apelacion_id].estado, "PENDIENTE")
+        self.assertIsNotNone(mundo.ms.obtener_restriccion(SESION))
+        self.assertEqual(mundo.ms.obtener_infracciones(SESION), 2)
+
+
+# ======================================================================
+# Etapa 3A.1: margen para el recordatorio y limitaciones del servidor
+# ======================================================================
+from api.agente.agente_apelaciones import (  # noqa: E402
+    LIMITACION_SIN_MARGEN,
+    LIMITACION_TRAS_RECORDATORIO,
+)
+
+LIM_HISTORIAL = ("Investigación incompleta: no se consultó obtener_historial_sesion, "
+                 "requerida porque numero_infraccion >= 2.")
+LIM_POLITICA = ("Investigación incompleta: no se consultó consultar_politica_sancion, "
+                "requerida porque coherente_con_politica es false.")
+
+
+def recordatorios_enviados(cliente):
+    ultima = cliente.llamadas[-1]["mensajes"]
+    return sum(
+        1 for m in ultima
+        if m["role"] == "user" and isinstance(m["content"], str)
+        and "RECORDATORIO DEL SERVIDOR" in m["content"]
+    )
+
+
+class TestMargenDelRecordatorio(Base):
+    def prematuro(self, *extra):
+        return [respuesta_con_herramientas(*MINIMAS), respuesta_final(recomendacion("RECHAZAR")), *extra]
+
+    def test_1_y_4_sin_margen_de_iteraciones_no_hay_recordatorio_y_es_insuficiente(self):
+        # Iteración 2 de 4 con 2 pendientes: hacen falta 3 iteraciones libres y hay 2.
+        guion = self.prematuro(respuesta_con_herramientas(HISTORIAL, POLITICA, prefijo="b"),
+                               respuesta_final(recomendacion("RECHAZAR")))
+        mundo, _, r = self.correr(guion, ConfigAgente(max_iteraciones=4))
+        self.assertEqual(r.estado, COMPLETADO)  # no FALLIDO/LIMITE_ITERACIONES
+        self.assertEqual(mundo.cliente.numero_llamadas, 2)
+        res = descongelar(r.resultado)
+        self.assertEqual(res["recomendacion"], "INSUFICIENTE")
+        self.assertEqual(res["limitaciones"], [LIM_HISTORIAL, LIM_POLITICA, LIMITACION_SIN_MARGEN])
+        self.assertFalse(res["metadatos"]["recordatorio_servidor"])
+        self.assertEqual(res["metadatos"]["recomendacion_propuesta_modelo"], "RECHAZAR")
+
+    def test_2_el_margen_depende_del_numero_de_pendientes(self):
+        # Mismo límite (4 iteraciones) pero solo falta 1 herramienta (coherencia true):
+        # 2 iteraciones libres bastan (1 consulta + 1 respuesta final).
+        mundo = Mundo(minutos=1)
+        guion = self.prematuro(respuesta_con_herramientas(HISTORIAL, prefijo="b"),
+                               respuesta_final(recomendacion("RECHAZAR")))
+        _, _, r = self.correr(guion, ConfigAgente(max_iteraciones=4), mundo=mundo)
+        self.assertEqual(descongelar(r.resultado)["recomendacion"], "RECHAZAR")
+        self.assertTrue(meta(r)["recordatorio_servidor"])
+
+    def test_el_peor_caso_de_una_consulta_por_turno_cabe_en_el_margen(self):
+        # 5 iteraciones, 2 pendientes: recordatorio en la 2.ª; luego 3, 4 (una
+        # herramienta cada una) y 5 (respuesta final) sin agotar el límite.
+        guion = self.prematuro(
+            respuesta_con_herramientas(HISTORIAL, prefijo="b"),
+            respuesta_con_herramientas(POLITICA, prefijo="c"),
+            respuesta_final(recomendacion("RECHAZAR")),
+        )
+        mundo, _, r = self.correr(guion, ConfigAgente(max_iteraciones=5))
+        self.assertEqual(r.estado, COMPLETADO)
+        self.assertEqual(mundo.cliente.numero_llamadas, 5)
+        self.assertEqual(descongelar(r.resultado)["recomendacion"], "RECHAZAR")
+        self.assertTrue(meta(r)["recordatorio_servidor"])
+
+    def test_3_limite_de_llamadas_con_margen_justo(self):
+        # 3 llamadas hechas, límite 5: quedan 2 = pendientes -> recordatorio y éxito.
+        guion = self.prematuro(respuesta_con_herramientas(HISTORIAL, POLITICA, prefijo="b"),
+                               respuesta_final(recomendacion("RECHAZAR")))
+        _, _, r = self.correr(guion, ConfigAgente(max_llamadas_herramientas=5))
+        self.assertEqual(descongelar(r.resultado)["recomendacion"], "RECHAZAR")
+        self.assertEqual(meta(r)["llamadas_herramientas"], 5)
+
+    def test_3_y_4_sin_margen_de_llamadas_es_insuficiente_no_fallido(self):
+        _, _, r = self.correr(self.prematuro(), ConfigAgente(max_llamadas_herramientas=4))
+        self.assertEqual(r.estado, COMPLETADO)
+        res = descongelar(r.resultado)
+        self.assertEqual(res["recomendacion"], "INSUFICIENTE")
+        self.assertEqual(res["limitaciones"][-1], LIMITACION_SIN_MARGEN)
+
+    def test_5_nunca_mas_de_un_recordatorio(self):
+        guion = self.prematuro(
+            respuesta_con_herramientas(HISTORIAL, prefijo="b"),   # solo una de las dos
+            respuesta_final(recomendacion("RECHAZAR")),
+            respuesta_final(recomendacion("RECHAZAR")),           # nunca se pide
+        )
+        mundo, _, r = self.correr(guion)
+        self.assertEqual(mundo.cliente.numero_llamadas, 4)
+        self.assertEqual(recordatorios_enviados(mundo.cliente), 1)
+        res = descongelar(r.resultado)
+        self.assertEqual(res["recomendacion"], "INSUFICIENTE")
+        self.assertEqual(res["limitaciones"], [LIM_POLITICA, LIMITACION_TRAS_RECORDATORIO])
+
+    def test_10_los_fallos_tras_el_recordatorio_conservan_su_codigo(self):
+        guion = self.prematuro(
+            respuesta_con_herramientas(("obtener_historial_sesion", {"x": 1}),
+                                       ("consultar_politica_sancion", {"y": 2}),
+                                       ("inventada", {}), prefijo="b"),
+            # Ya recibió esos errores y vuelve a equivocarse 3 veces (> 2).
+            respuesta_con_herramientas(("inventada", {}), ("x_1", {}), ("x_2", {}), prefijo="c"),
+        )
+        _, _, r = self.correr(guion)
+        self.assertFallo(r, CODIGO_USO_INDEBIDO)
+
+    def test_10_agotar_iteraciones_sin_recordatorio_sigue_siendo_fallido(self):
+        guion = [respuesta_con_herramientas(MINIMAS[0], prefijo=f"t{i}") for i in range(3)]
+        _, _, r = self.correr(guion, ConfigAgente(max_iteraciones=3))
+        self.assertFallo(r, CODIGO_LIMITE_ITERACIONES)
+
+
+class TestLimitacionesDelServidor(Base):
+    def test_6_7_8_rebaja_descarta_limitaciones_del_modelo(self):
+        texto_modelo = "Comprobé la política y el historial: todo correcto."
+        propuesta = recomendacion(
+            "APROBAR",
+            fundamentos="Argumento a medio investigar del modelo.",
+            evidencias=[EVID_APELACION, EVID_INCIDENTE, EVID_REEVAL],
+            limitaciones=[texto_modelo],
+        )
+        guion = [respuesta_con_herramientas(*MINIMAS), respuesta_final(propuesta),
+                 respuesta_final(propuesta)]
+        _, _, r = self.correr(guion)
+        res = descongelar(r.resultado)
+        self.assertEqual(res["recomendacion"], "INSUFICIENTE")
+        # 6: ni las limitaciones ni los fundamentos del modelo aparecen.
+        self.assertNotIn(texto_modelo, json.dumps(res, ensure_ascii=False))
+        self.assertNotIn("medio investigar", res["fundamentos"])
+        self.assertEqual(res["limitaciones"],
+                         [LIM_HISTORIAL, LIM_POLITICA, LIMITACION_TRAS_RECORDATORIO])
+        # 7: solo las evidencias verificadas por el servidor.
+        self.assertEqual([e["observacion"] for e in res["evidencias"]], ["obs_1", "obs_2", "obs_3"])
+        # 8: la propuesta del modelo queda como metadato informativo.
+        self.assertEqual(res["metadatos"]["recomendacion_propuesta_modelo"], "APROBAR")
+        self.assertIs(res["requiere_decision_humana"], True)
+
+    def test_9_insuficiente_propio_del_modelo_conserva_su_contenido(self):
+        propia = {"recomendacion": "INSUFICIENTE", "fundamentos": "Faltan datos para decidir.",
+                  "evidencias": [EVID_APELACION], "limitaciones": ["No consulté el historial."]}
+        guion = [respuesta_con_herramientas(*MINIMAS), respuesta_final(propia)]
+        mundo, _, r = self.correr(guion)
+        self.assertEqual(mundo.cliente.numero_llamadas, 2)
+        res = descongelar(r.resultado)
+        self.assertEqual(res["recomendacion"], "INSUFICIENTE")
+        self.assertEqual(res["fundamentos"], "Faltan datos para decidir.")
+        self.assertEqual(res["limitaciones"], ["No consulté el historial."])
+        self.assertIsNone(res["metadatos"]["recomendacion_propuesta_modelo"])
+        self.assertFalse(res["metadatos"]["recordatorio_servidor"])
+
+
+
+# ======================================================================
+# Política de errores de herramienta (ver AgenteApelaciones._ciclo):
+#   * cada turno se procesa entero y se evalúa al terminar;
+#   * el primer turno con errores está exento (el modelo aún no recibió
+#     retroalimentación); sus errores se le devuelven;
+#   * se acumulan los errores de los turnos POSTERIORES; si superan
+#     M = max_errores_herramienta (2) -> USO_INDEBIDO_HERRAMIENTAS.
+SECRETO_ARG = "valor-secreto-7781"
+NOMBRES_REALES = ("obtener_apelacion", "obtener_incidente", "reevaluar_comentario",
+                  "obtener_historial_sesion", "consultar_politica_sancion")
+TRES_CON_ARGUMENTOS = [(n, {"apelacion_id": SECRETO_ARG}) for n in NOMBRES_REALES[:3]]
+TRES_INVENTADAS = [(n, {}) for n in ("get_appeal", "get_incident", "get_history")]
+LOGGER_AGENTE = "api.agente.agente_apelaciones"
+
+
+def resultados_recibidos(cliente, llamada):
+    """tool_result que el modelo recibió en la petición nº ``llamada`` (0-based)."""
+    return cliente.llamadas[llamada]["mensajes"][-1]["content"]
+
+
+def errores_turno(n, prefijo):
+    """Turno con ``n`` llamadas a herramientas inexistentes."""
+    return respuesta_con_herramientas(*[(f"inventada_{i}", {}) for i in range(n)], prefijo=prefijo)
+
+
+class TestPoliticaErroresPorTurno(Base):
+    # --- Secuencias de la política (errores por turno, M = 2) -------------
+    def test_3_y_luego_0_completa(self):
+        guion = [
+            respuesta_con_herramientas(*TRES_CON_ARGUMENTOS),
+            respuesta_con_herramientas(*TODAS, prefijo="b"),
+            respuesta_final(recomendacion("APROBAR")),
+        ]
+        mundo, _, r = self.correr(guion)
+        self.assertEqual(r.estado, COMPLETADO)
+        recibidos = resultados_recibidos(mundo.cliente, 1)
+        self.assertEqual([x["tool_use_id"] for x in recibidos], ["toolu_1", "toolu_2", "toolu_3"])
+        self.assertTrue(all(x["is_error"] for x in recibidos))
+        self.assertTrue(all("no admite argumentos" in x["content"] for x in recibidos))
+        traza = meta(r)["traza_herramientas"]
+        self.assertEqual([t["codigo_error"] for t in traza[:3]], [ERROR_ARGUMENTOS_NO_ADMITIDOS] * 3)
+        self.assertEqual(sum(t["error"] for t in traza), 3)  # el total supera M: exención explícita
+        self.assertEqual(mundo.ap._por_id[mundo.apelacion_id].estado, "PENDIENTE")
+
+    def test_3_y_luego_1_continua(self):
+        guion = [
+            respuesta_con_herramientas(*TRES_CON_ARGUMENTOS),
+            respuesta_con_herramientas(("inventada", {}), *TODAS, prefijo="b"),
+            respuesta_final(recomendacion("APROBAR")),
+        ]
+        mundo, _, r = self.correr(guion)
+        self.assertEqual(r.estado, COMPLETADO)
+        self.assertEqual(mundo.cliente.numero_llamadas, 3)
+        self.assertEqual(sum(t["error"] for t in meta(r)["traza_herramientas"]), 4)
+
+    def test_3_y_luego_2_continua(self):
+        guion = [
+            respuesta_con_herramientas(*TRES_CON_ARGUMENTOS),
+            errores_turno(2, "b"),
+            respuesta_con_herramientas(*TODAS, prefijo="c"),
+            respuesta_final(recomendacion("APROBAR")),
+        ]
+        mundo, _, r = self.correr(guion)
+        self.assertEqual(r.estado, COMPLETADO)
+        self.assertEqual(mundo.cliente.numero_llamadas, 4)
+        self.assertEqual(sum(t["error"] for t in meta(r)["traza_herramientas"]), 5)
+
+    def test_3_y_luego_3_termina_en_uso_indebido(self):
+        guion = [
+            respuesta_con_herramientas(*TRES_CON_ARGUMENTOS),
+            respuesta_con_herramientas(*TRES_INVENTADAS, prefijo="b"),
+            respuesta_final(recomendacion("APROBAR")),
+        ]
+        mundo, _, r = self.correr(guion)
+        self.assertFallo(r, CODIGO_USO_INDEBIDO)
+        self.assertEqual(mundo.cliente.numero_llamadas, 2)
+        self.assertEqual(mundo.ap._por_id[mundo.apelacion_id].estado, "PENDIENTE")
+
+    def test_3_1_1_1_termina_en_el_cuarto_turno(self):
+        guion = [
+            respuesta_con_herramientas(*TRES_CON_ARGUMENTOS),
+            errores_turno(1, "b"),
+            errores_turno(1, "c"),
+            errores_turno(1, "d"),
+            respuesta_final(recomendacion("APROBAR")),
+        ]
+        mundo, _, r = self.correr(guion)
+        self.assertFallo(r, CODIGO_USO_INDEBIDO)
+        self.assertEqual(mundo.cliente.numero_llamadas, 4)
+
+    def test_1_1_1_1_termina_en_el_cuarto_turno(self):
+        guion = [errores_turno(1, p) for p in "abcd"] + [respuesta_final(recomendacion("APROBAR"))]
+        mundo, _, r = self.correr(guion)
+        self.assertFallo(r, CODIGO_USO_INDEBIDO)
+        self.assertEqual(mundo.cliente.numero_llamadas, 4)
+
+    def test_2_2_2_termina_cuando_el_acumulado_posterior_supera_2(self):
+        # Turno 1 exento; turno 2 -> acumulado 2 (no supera); turno 3 -> 4 > 2.
+        guion = [errores_turno(2, p) for p in "abc"] + [respuesta_final(recomendacion("APROBAR"))]
+        mundo, _, r = self.correr(guion)
+        self.assertFallo(r, CODIGO_USO_INDEBIDO)
+        self.assertEqual(mundo.cliente.numero_llamadas, 3)
+
+    def test_los_errores_del_primer_turno_no_se_suman_al_acumulado_posterior(self):
+        # 5 errores exentos + 2 posteriores: si se sumaran (7 > 2) cortaría en
+        # el turno 2; como solo cuentan los 2 posteriores, completa.
+        cinco = [(n, {"x": 1}) for n in NOMBRES_REALES]
+        guion = [
+            respuesta_con_herramientas(*cinco),
+            errores_turno(2, "b"),
+            respuesta_con_herramientas(*MINIMAS, prefijo="c"),  # 5 + 2 + 3 = 10 llamadas (el límite)
+            respuesta_final(recomendacion("APROBAR")),
+        ]
+        mundo, _, r = self.correr(guion)
+        self.assertEqual(r.estado, COMPLETADO)
+        self.assertEqual(mundo.cliente.numero_llamadas, 4)
+        self.assertEqual(meta(r)["llamadas_herramientas"], 10)
+        self.assertEqual(sum(t["error"] for t in meta(r)["traza_herramientas"]), 7)
+
+    def test_1_1_1_y_luego_correccion_completa(self):
+        # Exento + 2 tras el aviso = no supera M: puede completar.
+        guion = [errores_turno(1, p) for p in "abc"] + [
+            respuesta_con_herramientas(*TODAS, prefijo="d"),
+            respuesta_final(recomendacion("APROBAR")),
+        ]
+        _, _, r = self.correr(guion)
+        self.assertEqual(r.estado, COMPLETADO)
+
+    def test_los_errores_llegan_al_modelo_antes_de_aplicar_el_limite(self):
+        guion = [
+            respuesta_con_herramientas(*TRES_CON_ARGUMENTOS),
+            errores_turno(2, "b"),
+            errores_turno(1, "c"),
+        ]
+        mundo, _, r = self.correr(guion)
+        self.assertFallo(r, CODIGO_USO_INDEBIDO)
+        self.assertEqual(mundo.cliente.numero_llamadas, 3)
+        # Antes del turno que supera el límite, el modelo recibió TODOS los
+        # mensajes de error de los turnos anteriores.
+        self.assertEqual(len(resultados_recibidos(mundo.cliente, 1)), 3)
+        self.assertEqual(len(resultados_recibidos(mundo.cliente, 2)), 2)
+        for llamada in (1, 2):
+            self.assertTrue(all(x["is_error"] for x in resultados_recibidos(mundo.cliente, llamada)))
+
+    # --- Variantes del primer turno exento --------------------------------
+    def test_seis_invalidas_en_paralelo_se_procesan_todas_sin_corte_prematuro(self):
+        seis = [(n, {"x": 1}) for n in NOMBRES_REALES] + [("inventada", {})]
+        guion = [
+            respuesta_con_herramientas(*seis),
+            respuesta_con_herramientas(*MINIMAS, prefijo="b"),  # 6 + 3 = 9 llamadas
+            respuesta_final(recomendacion("APROBAR")),
+        ]
+        mundo, _, r = self.correr(guion)
+        recibidos = resultados_recibidos(mundo.cliente, 1)
+        self.assertEqual(len(recibidos), 6)
+        self.assertTrue(all(x["is_error"] for x in recibidos))
+        self.assertEqual(r.estado, COMPLETADO)
+        self.assertEqual(meta(r)["llamadas_herramientas"], 9)
+        self.assertEqual(sum(t["error"] for t in meta(r)["traza_herramientas"]), 6)
+
+    def test_tres_nombres_inventados_devuelven_herramienta_desconocida(self):
+        guion = [
+            respuesta_con_herramientas(*TRES_INVENTADAS),
+            respuesta_con_herramientas(*TODAS, prefijo="b"),
+            respuesta_final(recomendacion("APROBAR")),
+        ]
+        mundo, _, r = self.correr(guion)
+        self.assertEqual(r.estado, COMPLETADO)
+        recibidos = resultados_recibidos(mundo.cliente, 1)
+        self.assertEqual(len(recibidos), 3)
+        self.assertTrue(all(x["is_error"] for x in recibidos))
+        traza = meta(r)["traza_herramientas"]
+        self.assertEqual([(t["herramienta"], t["codigo_error"]) for t in traza[:3]],
+                         [("desconocida", ERROR_HERRAMIENTA_DESCONOCIDA)] * 3)
+
+    def test_el_primer_turno_con_errores_puede_no_ser_el_primero(self):
+        # La exención es del primer turno CON errores, aunque llegue después.
+        guion = [
+            respuesta_con_herramientas(*MINIMAS),
+            respuesta_con_herramientas(*TRES_INVENTADAS, prefijo="b"),
+            respuesta_con_herramientas(*CONDICIONALES, prefijo="c"),
+            respuesta_final(recomendacion("APROBAR")),
+        ]
+        _, _, r = self.correr(guion)
+        self.assertEqual(r.estado, COMPLETADO)
+
+    def test_0_3_3_exento_tardio_y_corte_en_el_tercer_turno(self):
+        # Turno 1 sin errores; turno 2 (primero con errores) exento; turno 3
+        # suma 3 > 2 errores tras la retroalimentación.
+        guion = [
+            respuesta_con_herramientas(*MINIMAS),
+            respuesta_con_herramientas(*TRES_INVENTADAS, prefijo="b"),
+            errores_turno(3, "c"),
+            respuesta_final(recomendacion("APROBAR")),
+        ]
+        mundo, _, r = self.correr(guion)
+        self.assertFallo(r, CODIGO_USO_INDEBIDO)
+        self.assertEqual(mundo.cliente.numero_llamadas, 3)
+        # Tras el turno 1 recibió 3 resultados válidos...
+        primeros = resultados_recibidos(mundo.cliente, 1)
+        self.assertEqual(len(primeros), 3)
+        self.assertFalse(any(x["is_error"] for x in primeros))
+        # ...y antes del turno 3 recibió los 3 errores del turno exento.
+        recibidos = resultados_recibidos(mundo.cliente, 2)
+        self.assertEqual([x["tool_use_id"] for x in recibidos], ["b_1", "b_2", "b_3"])
+        self.assertTrue(all(x["is_error"] for x in recibidos))
+        self.assertEqual(mundo.ap._por_id[mundo.apelacion_id].estado, "PENDIENTE")
+
+    def test_la_evaluacion_del_limite_de_errores_esta_fuera_del_bucle_de_llamadas(self):
+        # Guarda estática: max_errores_herramienta se lee en UN solo sitio del
+        # módulo, y ese sitio es una sentencia del turno POSTERIOR al bucle
+        # "for uso in usos", nunca dentro de él.
+        import api.agente.agente_apelaciones as modulo
+        arbol = ast.parse(Path(modulo.__file__).read_text(encoding="utf-8"))
+        lecturas = [n for n in ast.walk(arbol)
+                    if isinstance(n, ast.Attribute) and n.attr == "max_errores_herramienta"]
+        self.assertEqual(len(lecturas), 1, "max_errores_herramienta se evalúa en más de un sitio")
+        lectura = lecturas[0]
+
+        ciclo = [n for n in ast.walk(arbol) if isinstance(n, ast.FunctionDef) and n.name == "_ciclo"]
+        self.assertEqual(len(ciclo), 1)
+        turnos = [n for n in ast.walk(ciclo[0]) if isinstance(n, ast.For)
+                  and isinstance(n.target, ast.Name) and n.target.id == "iteracion"]
+        self.assertEqual(len(turnos), 1)
+        cuerpo = turnos[0].body
+
+        def contiene(sentencia, nodo):
+            return any(x is nodo for x in ast.walk(sentencia))
+
+        bucles = [i for i, st in enumerate(cuerpo) if isinstance(st, ast.For)
+                  and isinstance(st.target, ast.Name) and st.target.id == "uso"
+                  and isinstance(st.iter, ast.Name) and st.iter.id == "usos"]
+        self.assertEqual(len(bucles), 1, "no se encontró el bucle de llamadas del turno")
+        bucle = cuerpo[bucles[0]]
+        self.assertFalse(contiene(bucle, lectura), "el límite se evalúa dentro del bucle de llamadas")
+        evaluacion = [i for i, st in enumerate(cuerpo) if contiene(st, lectura)]
+        self.assertEqual(len(evaluacion), 1, "el límite no se evalúa en el cuerpo del turno")
+        self.assertGreater(evaluacion[0], bucles[0], "el límite se evalúa antes del bucle de llamadas")
+        # Y lanza USO_INDEBIDO desde esa misma sentencia posterior al bucle.
+        sentencia = cuerpo[evaluacion[0]]
+        self.assertTrue(any(isinstance(n, ast.Name) and n.id == "CODIGO_USO_INDEBIDO"
+                            for n in ast.walk(sentencia)))
+        self.assertFalse(any(isinstance(n, ast.Name) and n.id == "CODIGO_USO_INDEBIDO"
+                             for n in ast.walk(bucle)))
+
+    def test_el_corte_se_evalua_al_terminar_el_turno(self):
+        # En el turno que supera el límite se procesan también las llamadas
+        # válidas que siguen a los errores antes de terminar.
+        guion = [
+            respuesta_con_herramientas(*TRES_INVENTADAS),
+            respuesta_con_herramientas(*TRES_INVENTADAS, *MINIMAS, prefijo="b"),
+        ]
+        mundo, _, r = self.correr(guion)
+        self.assertFallo(r, CODIGO_USO_INDEBIDO)
+        self.assertEqual(mundo.clasif.llamadas, ["comentario ofensivo"])  # reevaluar_comentario se ejecutó
+
+    # --- Límites existentes ------------------------------------------------
+    def test_el_limite_de_llamadas_totales_sigue_cortando_en_el_acto(self):
+        seis = [(n, {"x": 1}) for n in NOMBRES_REALES] + [("inventada", {})]
+        guion = [
+            respuesta_con_herramientas(*seis),
+            respuesta_con_herramientas(*TODAS, prefijo="b"),  # 6 + 5 = 11 > 10
+            respuesta_final(recomendacion("APROBAR")),
+        ]
+        mundo, _, r = self.correr(guion)
+        self.assertFallo(r, CODIGO_LIMITE_LLAMADAS)
+        self.assertEqual(mundo.cliente.numero_llamadas, 2)
+
+    def test_el_limite_de_iteraciones_acota_los_reintentos(self):
+        guion = [errores_turno(1, f"t{i}") for i in range(10)]
+        mundo, _, r = self.correr(guion, ConfigAgente(max_errores_herramienta=10, max_iteraciones=4))
+        self.assertFallo(r, CODIGO_LIMITE_ITERACIONES)
+        self.assertEqual(mundo.cliente.numero_llamadas, 4)
+
+    def test_con_la_configuracion_por_defecto_6_iteraciones_y_10_llamadas(self):
+        cfg = ConfigAgente()
+        self.assertEqual((cfg.max_iteraciones, cfg.max_llamadas_herramientas, cfg.max_errores_herramienta),
+                         (6, 10, 2))
+        # 2 errores por turno tras el exento: el 2.º turno posterior ya suma 4 > 2.
+        guion = [errores_turno(2, p) for p in "abcdef"]
+        mundo, _, r = self.correr(guion)
+        self.assertFallo(r, CODIGO_USO_INDEBIDO)
+        self.assertEqual(mundo.cliente.numero_llamadas, 3)
+
+    # --- Log y caché ---------------------------------------------------------
+    def test_el_log_del_fallo_identifica_herramienta_codigo_argumentos_y_turno_sin_valores(self):
+        guion = [
+            respuesta_con_herramientas(*TRES_CON_ARGUMENTOS),
+            respuesta_con_herramientas(("obtener_incidente", {"token": SECRETO_ARG}),
+                                       ("get_appeal", {}), ("get_other", {}), prefijo="b"),
+        ]
+        with self.assertLogs(LOGGER_AGENTE, level="WARNING") as capturado:
+            _, _, r = self.correr(guion)
+        self.assertFallo(r, CODIGO_USO_INDEBIDO)
+        log = "\n".join(capturado.output)
+        self.assertIn("FALLIDO (USO_INDEBIDO_HERRAMIENTAS)", log)
+        self.assertIn("6 llamadas a herramientas, 6 con error", log)
+        self.assertIn("turno=1 herramienta=obtener_apelacion codigo=ARGUMENTOS_NO_ADMITIDOS "
+                      "argumentos_rechazados=[apelacion_id]", log)
+        self.assertIn("turno=2 herramienta=obtener_incidente codigo=ARGUMENTOS_NO_ADMITIDOS "
+                      "argumentos_rechazados=[token]", log)
+        self.assertIn("turno=2 herramienta=desconocida codigo=HERRAMIENTA_DESCONOCIDA "
+                      "argumentos_rechazados=[]", log)
+        for prohibido in (SECRETO_ARG, "get_appeal", "get_other", "comentario ofensivo",
+                          "Creo que fue un error"):
+            self.assertNotIn(prohibido, log)
+
+    def test_un_analisis_completado_no_escribe_log_de_fallo(self):
+        guion = [
+            respuesta_con_herramientas(*TRES_CON_ARGUMENTOS),
+            respuesta_con_herramientas(*TODAS, prefijo="b"),
+            respuesta_final(recomendacion("APROBAR")),
+        ]
+        with self.assertNoLogs(LOGGER_AGENTE, level="WARNING"):
+            _, _, r = self.correr(guion)
+        self.assertEqual(r.estado, COMPLETADO)
+
+    def test_el_fallo_no_se_guarda_como_completado_ni_se_sirve_desde_cache(self):
+        mundo = Mundo()
+        guion = [
+            respuesta_con_herramientas(*TRES_CON_ARGUMENTOS),
+            respuesta_con_herramientas(*TRES_INVENTADAS, prefijo="b"),
+            respuesta_con_herramientas(*TODAS, prefijo="c"),
+            respuesta_final(recomendacion("APROBAR")),
+        ]
+        agente = mundo.agente(guion)
+        r1 = agente.analizar(mundo.apelacion_id, mundo.proveedor)
+        self.assertFallo(r1, CODIGO_USO_INDEBIDO)
+        self.assertEqual([a.estado for a in mundo.store.historial(mundo.apelacion_id)], [FALLIDO])
+        r2 = agente.analizar(mundo.apelacion_id, mundo.proveedor)
+        self.assertFalse(r2.desde_cache)
+        self.assertEqual(r2.estado, COMPLETADO)
+        self.assertEqual(mundo.cliente.numero_llamadas, 4)
+        self.assertEqual(sorted(a.estado for a in mundo.store.historial(mundo.apelacion_id)),
+                         sorted([FALLIDO, COMPLETADO]))
+
+
+class TestDiagnosticoDeFallos(Base):
+    """Etapa 4H.1 (solo diagnóstico; sin cambios de política): qué queda tras un
+    análisis USO_INDEBIDO_HERRAMIENTAS en el que intervienen los tres tipos de
+    error de herramienta."""
+
+    def _uso_indebido_mixto(self):
+        mundo = Mundo()
+        mundo.inc._por_sesion.clear()  # reevaluar_comentario fallará al ejecutarse
+        guion = [
+            # Turno 1 (exento): argumento no admitido + herramienta desconocida.
+            respuesta_con_herramientas(("obtener_apelacion", {"apelacion_id": SECRETO_ARG}),
+                                       ("borrar_todo", {"nota": SECRETO_ARG})),
+            # Turno 2: tres errores de ejecución tras el aviso -> USO_INDEBIDO.
+            respuesta_con_herramientas(("reevaluar_comentario", {}), ("reevaluar_comentario", {}),
+                                       ("reevaluar_comentario", {}), prefijo="b"),
+        ]
+        with self.assertLogs(LOGGER_AGENTE, level="WARNING") as capturado:
+            _, _, r = self.correr(guion, mundo=mundo)
+        return mundo, r, "\n".join(capturado.output)
+
+    def test_el_log_distingue_error_de_ejecucion_de_argumentos_y_herramienta_desconocida(self):
+        _, r, log = self._uso_indebido_mixto()
+        self.assertFallo(r, CODIGO_USO_INDEBIDO)
+        self.assertIn("FALLIDO (USO_INDEBIDO_HERRAMIENTAS): 5 llamadas a herramientas, 5 con error", log)
+        self.assertIn("turno=1 herramienta=obtener_apelacion codigo=ARGUMENTOS_NO_ADMITIDOS "
+                      "argumentos_rechazados=[apelacion_id]", log)
+        self.assertIn("turno=1 herramienta=desconocida codigo=HERRAMIENTA_DESCONOCIDA "
+                      "argumentos_rechazados=[]", log)
+        self.assertEqual(log.count("turno=2 herramienta=reevaluar_comentario codigo=ERROR_EJECUCION "
+                                   "argumentos_rechazados=[]"), 3)
+
+    def test_el_log_no_contiene_valores_comentarios_motivos_ni_identificadores_de_sesion(self):
+        mundo, _, log = self._uso_indebido_mixto()
+        for prohibido in (SECRETO_ARG, "borrar_todo", "nota", "comentario ofensivo",
+                          "Creo que fue un error", SESION, mundo.apelacion_id):
+            self.assertNotIn(prohibido, log)
+
+    def test_tras_uso_indebido_solo_se_conserva_el_codigo_sin_traza_ni_resultado(self):
+        mundo, r, _ = self._uso_indebido_mixto()
+        [guardado] = mundo.store.historial(mundo.apelacion_id)
+        self.assertEqual((guardado.estado, guardado.codigo_error), (FALLIDO, CODIGO_USO_INDEBIDO))
+        self.assertIsNone(guardado.resultado)  # la traza por llamada solo queda en el log
+        self.assertIsNotNone(guardado.fecha_fin)
+        self.assertIsNotNone(guardado.duracion_segundos)
 
 
 if __name__ == "__main__":

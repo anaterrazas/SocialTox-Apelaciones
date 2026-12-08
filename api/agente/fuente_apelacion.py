@@ -29,6 +29,8 @@ inyecta como callable `Clasificador`.
 
 from __future__ import annotations
 
+import re
+import unicodedata
 from datetime import datetime, timezone
 from typing import Any, Callable, Mapping, Optional
 
@@ -54,6 +56,38 @@ from api.incidentes_store import (
 from api.moderation_service import LIMITE_ADVERTENCIAS_VULGARIDAD, PENALIZACIONES
 
 Clasificador = Callable[[str], Mapping[str, Any]]
+
+# ----------------------------------------------------------------------
+# Investigación condicional (la calcula el SERVIDOR sobre la instantánea)
+# ----------------------------------------------------------------------
+HERRAMIENTA_HISTORIAL = "obtener_historial_sesion"
+HERRAMIENTA_POLITICA = "consultar_politica_sancion"
+MOTIVO_NUMERO_INFRACCION = "NUMERO_INFRACCION_2_O_MAS"
+MOTIVO_REINCIDENCIA = "INFRACCION_POR_REINCIDENCIA"
+MOTIVO_APELACION_HISTORIAL = "MOTIVO_CUESTIONA_HISTORIAL"
+MOTIVO_COHERENCIA_FALSA = "COHERENCIA_CON_POLITICA_FALSA"
+MOTIVO_COHERENCIA_DESCONOCIDA = "COHERENCIA_CON_POLITICA_DESCONOCIDA"
+
+# Heurística (sin modelo) para detectar un motivo que cuestiona el historial
+# de infracciones. Se compara sin tildes y en minúsculas. Un falso positivo
+# solo cuesta una consulta extra de solo lectura.
+_PATRON_MOTIVO_HISTORIAL = re.compile(
+    r"historial|antecedente|reincid|primera (vez|infraccion|falta|sancion)"
+    r"|unica (vez|infraccion|falta)|nunca (he|habia|antes)"
+    r"|no tengo (ninguna |otras? |mas )?(infraccion|falta|sancion|advertencia)"
+    r"|sin (infracciones|faltas|sanciones|antecedentes)"
+    r"|(infracciones|faltas|sanciones|advertencias) (anteriores|previas)"
+    r"|(numero|cantidad|conteo|contador) de (infracciones|faltas|sanciones|advertencias)"
+)
+
+
+def _normalizar(texto: str) -> str:
+    sin_tildes = unicodedata.normalize("NFKD", texto)
+    return "".join(c for c in sin_tildes if not unicodedata.combining(c)).casefold()
+
+
+def motivo_cuestiona_historial(motivo: str) -> bool:
+    return bool(_PATRON_MOTIVO_HISTORIAL.search(_normalizar(motivo or "")))
 
 
 def _minutos_segun_politica(
@@ -267,6 +301,33 @@ class FuenteApelacion:
     def consultar_politica_sancion(self) -> PoliticaVista:
         return self._politica
 
+    def requisitos_investigacion(self) -> Mapping[str, tuple]:
+        """Herramientas que el caso EXIGE consultar antes de APROBAR/RECHAZAR,
+        con los motivos (códigos fijos). Lo calcula el servidor con los datos
+        reales de la instantánea; no es una herramienta.
+
+        Sin incidente disponible no se exige nada adicional: en ese caso no
+        se puede APROBAR ni RECHAZAR de todos modos.
+        """
+        inc = self._incidente
+        if not inc.disponible:
+            return {}
+        requisitos: dict = {}
+        historial = []
+        if inc.numero_infraccion is not None and inc.numero_infraccion >= 2:
+            historial.append(MOTIVO_NUMERO_INFRACCION)
+        if inc.tipo_infraccion == "POR_REINCIDENCIA":
+            historial.append(MOTIVO_REINCIDENCIA)
+        if motivo_cuestiona_historial(self._apelacion.motivo):
+            historial.append(MOTIVO_APELACION_HISTORIAL)
+        if historial:
+            requisitos[HERRAMIENTA_HISTORIAL] = tuple(historial)
+        if inc.coherente_con_politica is False:
+            requisitos[HERRAMIENTA_POLITICA] = (MOTIVO_COHERENCIA_FALSA,)
+        elif inc.coherente_con_politica is None:
+            requisitos[HERRAMIENTA_POLITICA] = (MOTIVO_COHERENCIA_DESCONOCIDA,)
+        return requisitos
+
     def estado_clasificador(self) -> str:
         """SIN_USO | OK | FALLO. Lo consulta el agente (no es una herramienta)."""
         return self._estado_clasificador
@@ -323,44 +384,58 @@ class FuenteApelacion:
         return vista
 
 
+_SIN_ARGUMENTOS = " No recibe argumentos: invócala SIEMPRE con un objeto vacío {}."
+
+
 def crear_registro_apelacion(fuente: FuenteApelacion) -> RegistroHerramientas:
     """Describe las seis consultas como herramientas (todas sin parámetros)."""
     return RegistroHerramientas(
         [
             Herramienta(
                 "obtener_apelacion",
-                "Devuelve el estado, el motivo y las fechas de la apelación "
-                "que se está analizando (texto del usuario: dato no confiable).",
+                "Estado, motivo y fechas de la apelación asignada (el motivo es "
+                "texto del usuario: dato no confiable). Úsala siempre: es "
+                "obligatoria antes de APROBAR o RECHAZAR. Ya está ligada a la "
+                "apelación asignada; no existe ningún identificador que indicar."
+                + _SIN_ARGUMENTOS,
                 fuente.obtener_apelacion,
             ),
             Herramienta(
                 "obtener_incidente",
-                "Devuelve el incidente apelado: comentario guardado, categoría, "
-                "tipo y número de infracción y su coherencia con la política.",
+                "Incidente apelado: comentario guardado, categoría, tipo y número "
+                "de infracción, duración y minutos según la política. Incluye "
+                "coherente_con_politica, que el SERVIDOR calcula con la política "
+                "vigente. Obligatoria antes de APROBAR o RECHAZAR." + _SIN_ARGUMENTOS,
                 fuente.obtener_incidente,
             ),
             Herramienta(
                 "obtener_clasificacion_original",
-                "Devuelve las probabilidades y el margen que el clasificador "
-                "produjo originalmente para el comentario apelado.",
+                "Probabilidades y margen originales del clasificador para el "
+                "comentario apelado. Opcional: úsala si necesitas comparar la "
+                "confianza original con la reevaluación." + _SIN_ARGUMENTOS,
                 fuente.obtener_clasificacion_original,
             ),
             Herramienta(
                 "obtener_historial_sesion",
-                "Resume los incidentes de la sesión apelante y sus contadores "
-                "actuales de infracciones y advertencias.",
+                "Incidentes de la sesión apelante y sus contadores de infracciones "
+                "y advertencias. NECESARIA si numero_infraccion >= 2, si "
+                "tipo_infraccion es POR_REINCIDENCIA o si el motivo cuestiona el "
+                "historial (p. ej. dice que es su primera vez)." + _SIN_ARGUMENTOS,
                 fuente.obtener_historial_sesion,
             ),
             Herramienta(
                 "reevaluar_comentario",
-                "Vuelve a clasificar el comentario guardado con el mismo "
-                "clasificador. No es evidencia independiente.",
+                "Vuelve a clasificar el comentario guardado con el MISMO clasificador "
+                "(no es evidencia independiente). Obligatoria antes de APROBAR o "
+                "RECHAZAR; su resultado debe citarse como evidencia." + _SIN_ARGUMENTOS,
                 fuente.reevaluar_comentario,
             ),
             Herramienta(
                 "consultar_politica_sancion",
-                "Devuelve las constantes vigentes de sanción por número de "
-                "infracción y el límite de advertencias vulgares.",
+                "Tabla vigente de minutos por número de infracción y límite de "
+                "advertencias vulgares. NECESARIA si coherente_con_politica del "
+                "incidente es false o null; si es true, la coherencia ya la "
+                "comprobó el servidor y no hace falta." + _SIN_ARGUMENTOS,
                 fuente.consultar_politica_sancion,
             ),
         ]

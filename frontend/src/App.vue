@@ -1,7 +1,12 @@
 <script setup>
+import { nextTick, ref, watch } from 'vue'
 import AppSidebar from './components/AppSidebar.vue'
+import ApelacionesUsuario from './components/ApelacionesUsuario.vue'
+import EstadoApelacion from './components/EstadoApelacion.vue'
+import PanelModerador from './components/PanelModerador.vue'
 import DashboardView from './components/DashboardView.vue'
 import { useSocialTox } from './composables/useSocialTox'
+import { useAsociacionApelaciones } from './composables/useAsociacionApelaciones.js'
 const {
   pestanaActiva,
   apiConectada,
@@ -25,15 +30,7 @@ const {
   advertenciasRestantes,
   pipelineNLP,
   latenciaMs,
-  archivoSeleccionado,
-  nombreArchivo,
   cargandoLote,
-  totalFilasLote,
-  loteEjecutado,
-  errorLote,
-  filasOmitidas,
-  resultadosLote,
-  inputArchivoRef,
   metricasBackend,
   cargandoMetricas,
   errorMetricas,
@@ -59,7 +56,6 @@ const {
   busquedaDatos,
   historialAnalisis,
   filtroHistorial,
-  statsLoteResumen,
   muestrasDatosFiltradas,
   menuAbierto,
   busquedaHistorial,
@@ -76,22 +72,40 @@ const {
   consultarModelo,
   analizarTextoActual,
   limpiarAnalizador,
-  cargarEjemploLoteCsv,
-  dispararSeleccionArchivo,
-  manejarArchivoSeleccionado,
-  clasificarArchivoLote,
-  descargarResultadosLoteCsv,
   probarMuestraEnAnalizador,
   limpiarHistorial,
   navegar,
   CATEGORIAS_INFO,
 } = useSocialTox()
+// Apelaciones del usuario (Etapa 4C): el botón del aviso lleva al formulario.
+const apelacionesRef = ref(null)
+async function irAApelar() {
+  navegar('moderacion')
+  await nextTick()
+  document.getElementById('apelar-restriccion')?.scrollIntoView({ behavior: 'smooth' })
+  apelacionesRef.value?.enfocarFormulario()
+}
+
+// Historial de análisis <-> apelaciones de esta sesión (por incidente_id).
+// Se consulta al abrir la pestaña; el historial sigue siendo temporal.
+const asociacion = useAsociacionApelaciones({ solicitarAPI, historial: historialAnalisis })
+watch(pestanaActiva, (pestana) => {
+  if (pestana === 'historial') void asociacion.actualizar()
+})
+// Abre el detalle de la apelación en «Moderación y sanciones».
+async function verApelacion(id) {
+  detalleHistorial.value = null
+  navegar('moderacion')
+  await nextTick()
+  apelacionesRef.value?.abrirApelacion(id)
+}
+
 const titulos = {
   panel: 'Panel principal',
   analizar: 'Analizar comentario',
-  lote: 'Análisis por lotes',
   historial: 'Historial de análisis',
   moderacion: 'Moderación y sanciones',
+  revision: 'Revisión de apelaciones',
   metricas: 'Evaluación de modelos',
   datos: 'Muestras de comentarios',
 }
@@ -192,6 +206,20 @@ const titulos = {
           </table>
         </div>
       </section>
+      <ApelacionesUsuario
+        v-if="pestanaActiva === 'moderacion'"
+        ref="apelacionesRef"
+        :solicitar-api="solicitarAPI"
+        :bloqueado="bloqueado"
+        :sesion-lista="sesionLista"
+        @verificar-sesion="verificarFinRestriccion"
+      />
+      <!-- Etapa 4E: panel del moderador (sesión con cookie HttpOnly, solo lectura). -->
+      <PanelModerador
+        v-if="pestanaActiva === 'revision'"
+        :solicitar-api="solicitarAPI"
+        @resolucion-registrada="verificarFinRestriccion"
+      />
 
       <div class="session-status-note" role="status">
         <p>
@@ -206,7 +234,7 @@ const titulos = {
       </div>
       <section v-if="bloqueado" class="aviso-restriccion" role="alert" aria-live="polite">
         <div class="restriccion-cabecera">
-          <strong>Restricción activa</strong>
+          <strong>Restricción activa en esta sesión del navegador</strong>
           <span class="restriccion-etiqueta">RESTRINGIDO</span>
         </div>
         <p>{{ restriccionActiva.mensaje }}</p>
@@ -222,7 +250,7 @@ const titulos = {
           <div class="restriccion-barra" :style="{ width: `${progresoRestriccion}%` }"></div>
         </div>
         <p v-if="segundosRestantes > 0">
-          El análisis individual y por lotes está bloqueado hasta finalizar la restricción.
+          El análisis está bloqueado hasta finalizar la restricción.
         </p>
         <p v-else>
           El tiempo terminó. Se necesita confirmar con FastAPI que la sesión está habilitada.
@@ -234,6 +262,9 @@ const titulos = {
           @click="verificarFinRestriccion"
         >
           {{ comprobandoVencimiento ? 'Verificando...' : 'Verificar estado con servidor' }}
+        </button>
+        <button v-if="segundosRestantes > 0" class="btn-comprobar" type="button" @click="irAApelar">
+          Apelar esta restricción
         </button>
       </section>
 
@@ -632,159 +663,6 @@ const titulos = {
       </div>
 
       <!-- ==================================================================== -->
-      <!-- PESTAÑA 2: LOTE (Fiel a Imagen 1 y Imagen 2)                          -->
-      <!-- ==================================================================== -->
-      <div v-show="pestanaActiva === 'lote'" class="batch-view">
-        <!-- TARJETA 1: ANALIZAR UN ARCHIVO -->
-        <div class="content-card">
-          <h2 class="card-heading">Analizar un archivo</h2>
-          <p class="card-subheading">
-            Un .txt con una reseña por línea, o un .csv con una columna llamada «texto». CSV de una
-            sola columna, sin saltos dentro del texto. Máximo 500 reseñas y 1 MB. Cada análisis
-            aplica las reglas de moderación de tu sesión.
-          </p>
-
-          <div class="file-input-action-row">
-            <input
-              ref="inputArchivoRef"
-              type="file"
-              accept=".txt,.csv"
-              class="hidden-file-input"
-              @change="manejarArchivoSeleccionado"
-            />
-            <button class="btn-choose-file" @click="dispararSeleccionArchivo">
-              Seleccionar archivo
-            </button>
-            <span class="file-name-label">{{ nombreArchivo }}</span>
-
-            <button
-              class="btn-primary-classify"
-              :disabled="cargandoLote || cargando || bloqueado"
-              @click="clasificarArchivoLote"
-            >
-              <span v-if="cargandoLote" class="spinner"></span>
-              {{ cargandoLote ? 'Clasificando...' : 'Clasificar' }}
-            </button>
-          </div>
-
-          <p v-if="cargandoLote" role="status" class="batch-progress">
-            Procesando: {{ resultadosLote.length }} comentarios analizados ·
-            {{ filasOmitidas.length }} filas omitidas · {{ totalFilasLote }} líneas de archivo.
-          </p>
-          <div v-if="errorLote" class="error-banner" role="alert">{{ errorLote }}</div>
-          <div class="sample-file-prompt">
-            Prueba con
-            <a href="javascript:void(0)" class="link-sample" @click="cargarEjemploLoteCsv"
-              >ejemplo_lote.csv</a
-            >.
-          </div>
-        </div>
-
-        <!-- TARJETA 2 & 3 EN PARALELO (Resumen de Reseñas + Filas Omitidas) -->
-        <div v-if="loteEjecutado" class="grid-lote-summary">
-          <!-- TARJETA IZQUIERDA: RESEÑAS CLASIFICADAS -->
-          <div class="content-card">
-            <h3 class="card-subheading-bold">{{ statsLoteResumen.total }} reseñas clasificadas</h3>
-
-            <div class="batch-bars-summary">
-              <!-- Negativo -->
-              <div class="batch-bar-row">
-                <span class="batch-bar-label">Ofensivo (OFP/OFG)</span>
-                <div class="batch-bar-track">
-                  <div
-                    class="batch-bar-fill bar-negativo"
-                    :style="{ width: `${statsLoteResumen.pctNeg}%` }"
-                  ></div>
-                </div>
-                <span class="batch-bar-count"
-                  >{{ statsLoteResumen.neg }} ({{ statsLoteResumen.pctNeg }} %)</span
-                >
-              </div>
-
-              <!-- Neutro -->
-              <div class="batch-bar-row">
-                <span class="batch-bar-label">Vulgar (NOE)</span>
-                <div class="batch-bar-track">
-                  <div
-                    class="batch-bar-fill bar-neutro"
-                    :style="{ width: `${statsLoteResumen.pctNeu}%` }"
-                  ></div>
-                </div>
-                <span class="batch-bar-count"
-                  >{{ statsLoteResumen.neu }} ({{ statsLoteResumen.pctNeu }} %)</span
-                >
-              </div>
-
-              <!-- Positivo -->
-              <div class="batch-bar-row">
-                <span class="batch-bar-label">No ofensivo (NO)</span>
-                <div class="batch-bar-track">
-                  <div
-                    class="batch-bar-fill bar-positivo"
-                    :style="{ width: `${statsLoteResumen.pctPos}%` }"
-                  ></div>
-                </div>
-                <span class="batch-bar-count"
-                  >{{ statsLoteResumen.pos }} ({{ statsLoteResumen.pctPos }} %)</span
-                >
-              </div>
-            </div>
-
-            <button class="btn-download-csv" @click="descargarResultadosLoteCsv">
-              Descargar resultados (.csv)
-            </button>
-          </div>
-
-          <!-- TARJETA DERECHA: FILAS OMITIDAS -->
-          <div class="content-card">
-            <h3 class="card-subheading-bold">Filas omitidas</h3>
-            <p class="card-subheading-small">No cumplen la validación de la API.</p>
-
-            <ul class="omitted-list">
-              <li v-for="(om, idx) in filasOmitidas" :key="idx">
-                • Fila {{ om.fila }}: {{ om.motivo }}
-              </li>
-              <li v-if="filasOmitidas.length === 0" class="text-muted">
-                Ninguna fila omitida. Todas las filas fueron válidas.
-              </li>
-            </ul>
-          </div>
-        </div>
-
-        <!-- TABLA RESULTADOS (Fiel a Imagen 2) -->
-        <div v-if="loteEjecutado" class="content-card">
-          <h2 class="card-heading-results">Resultados</h2>
-
-          <div class="table-scroll">
-            <table class="batch-results-table">
-              <thead>
-                <tr>
-                  <th style="width: 70px">Fila</th>
-                  <th>Texto</th>
-                  <th style="width: 140px; text-align: center">Categoría / Moderación</th>
-                  <th style="width: 120px; text-align: right">Probabilidad</th>
-                </tr>
-              </thead>
-              <tbody>
-                <tr v-for="res in resultadosLote" :key="res.fila">
-                  <td class="text-muted">{{ res.fila }}</td>
-                  <td class="text-review-cell">{{ res.texto }}</td>
-                  <td style="text-align: center">
-                    <span class="sentiment-pill" :class="'pill-' + res.sentimiento.toLowerCase()">
-                      {{ res.sentimiento }} · {{ res.moderacion.estado }}
-                    </span>
-                  </td>
-                  <td style="text-align: right" class="text-prob font-mono">
-                    {{ res.probabilidad }}
-                  </td>
-                </tr>
-              </tbody>
-            </table>
-          </div>
-        </div>
-      </div>
-
-      <!-- ==================================================================== -->
       <!-- PESTAÑA 3: MÉTRICAS (Fiel a Imágenes 3, 4 y 5)                       -->
       <!-- ==================================================================== -->
       <div v-show="pestanaActiva === 'metricas'" class="metrics-view">
@@ -1122,7 +1000,11 @@ const titulos = {
               <h2 class="card-heading">Historial de Análisis</h2>
               <p class="card-subheading">
                 Análisis de esta página. Se borra al recargar. Reevaluar realiza un nuevo análisis y
-                puede aplicar moderación.
+                puede aplicar moderación. Si un análisis generó una sanción, se indica el estado de
+                su apelación (no el del comentario).
+              </p>
+              <p v-if="asociacion.error.value" class="historial-sin-apelacion" role="status">
+                {{ asociacion.error.value }}
               </p>
             </div>
             <button
@@ -1167,12 +1049,28 @@ const titulos = {
                     <span class="sentiment-pill" :class="'pill-' + h.categoria.toLowerCase()">
                       {{ h.categoria }} · {{ h.estadoMod }}
                     </span>
+                    <!-- Estado de la APELACIÓN (no del comentario), solo si hubo sanción. -->
+                    <span
+                      v-if="asociacion.apelacionDe(h)"
+                      class="historial-apelacion"
+                    >
+                      Apelación: <EstadoApelacion :estado="asociacion.apelacionDe(h).estado" />
+                    </span>
+                    <span v-else-if="h.incidenteId" class="historial-apelacion historial-sin-apelacion">
+                      Sanción sin apelación
+                    </span>
                   </td>
                   <td style="text-align: right" class="font-mono text-prob">
                     {{ h.probabilidad }}
                   </td>
                   <td>
                     <button class="btn-text-action" @click="detalleHistorial = h">Detalles</button
+                    ><button
+                      v-if="asociacion.apelacionDe(h)"
+                      class="btn-text-action"
+                      @click="verApelacion(asociacion.apelacionDe(h).id)"
+                    >
+                      Ver apelación</button
                     ><button
                       class="btn-text-action"
                       :disabled="bloqueado || cargando || cargandoLote"
@@ -1205,6 +1103,20 @@ const titulos = {
           <blockquote class="result-quote">{{ detalleHistorial.comentario }}</blockquote>
           <p>{{ detalleHistorial.categoria }} · Confianza {{ detalleHistorial.probabilidad }}</p>
           <p>{{ detalleHistorial.detalle.moderacion.mensaje }}</p>
+          <p v-if="asociacion.apelacionDe(detalleHistorial)" class="historial-apelacion-detalle">
+            Apelación {{ asociacion.apelacionDe(detalleHistorial).numero }} asociada a esta sanción:
+            <EstadoApelacion :estado="asociacion.apelacionDe(detalleHistorial).estado" />
+            <button
+              class="btn-text-action"
+              type="button"
+              @click="verApelacion(asociacion.apelacionDe(detalleHistorial).id)"
+            >
+              Ver apelación
+            </button>
+          </p>
+          <p v-else-if="detalleHistorial.incidenteId" class="historial-sin-apelacion">
+            Esta sanción no tiene una apelación asociada.
+          </p>
           <p v-for="(prob, cat) in detalleHistorial.detalle.probabilidades" :key="cat">
             {{ cat }}: {{ (prob * 100).toFixed(2) }} %
           </p>

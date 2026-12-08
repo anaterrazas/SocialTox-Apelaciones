@@ -225,7 +225,9 @@ class TestConfiguracionYActivacion(unittest.TestCase):
         self.assertEqual(
             (c.modelo, c.max_tokens_salida, c.max_tokens_entrada, c.timeout_segundos,
              c.max_analisis_reales, c.max_solicitudes, c.presupuesto_usd, c.triaje_habilitado),
-            ("claude-haiku-5-5", 1024, 40000, 30.0, 1, 10, Decimal("5"), False),
+            # 10 análisis reales (= cupo diario de AnalisisStore) y 60 solicitudes
+            # (10 análisis x 6 iteraciones como máximo).
+            ("claude-haiku-5-5", 1024, 40000, 30.0, 10, 60, Decimal("5"), False),
         )
         env = {"SOCIALTOX_ANTHROPIC_MODEL": "claude-otro-x", "SOCIALTOX_ANTHROPIC_MAX_OUTPUT_TOKENS": "256",
                "SOCIALTOX_ANTHROPIC_BUDGET_USD": "2.5", "SOCIALTOX_ANTHROPIC_TRIAGE_ENABLED": "TRUE"}

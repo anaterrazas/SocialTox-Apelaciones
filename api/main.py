@@ -10,7 +10,7 @@ from pydantic import BaseModel, Field
 
 # La configuración se valida ANTES de importar el clasificador (que carga el
 # modelo al importarse): si falta el secreto, se falla de inmediato.
-from api.config import obtener_session_secret
+from api.config import ORIGENES_PERMITIDOS, obtener_session_secret
 
 SESSION_SECRET = obtener_session_secret()
 
@@ -19,6 +19,8 @@ from api.moderation_store import moderation_store
 from api.moderation_service import evaluar_moderacion
 from api.incidentes_store import incidentes_store
 from api.rutas_apelaciones import router_usuario, router_moderador, router_proveedor
+from api.rutas_sesion_moderador import router_sesion_moderador
+from api.rutas_resolucion import router_resolucion
 from api.proveedor_llm import construir_cliente_desde_entorno
 from api.servicio_agente import instalar_servicio_agente
 
@@ -64,10 +66,9 @@ app = FastAPI(
 
 app.add_middleware(
     CORSMiddleware,
-    allow_origins=[
-        "http://localhost:5173",
-        "http://127.0.0.1:5173"
-    ],
+    # Lista cerrada compartida con la validación de Origin de la sesión de
+    # moderador (api.config.ORIGENES_PERMITIDOS): los mismos dos orígenes.
+    allow_origins=list(ORIGENES_PERMITIDOS),
     allow_credentials=True,
     allow_methods=["*"],
     allow_headers=["*"],
@@ -94,6 +95,8 @@ app.add_middleware(
 app.include_router(router_usuario)
 app.include_router(router_moderador)
 app.include_router(router_proveedor)
+app.include_router(router_sesion_moderador)
+app.include_router(router_resolucion)
 
 
 # ==========================================
@@ -295,8 +298,9 @@ def analizar(
     # Registrar el incidente (solo infracciones nuevas; sin logs
     # con contenido del comentario). Un fallo aquí no debe romper
     # la respuesta de moderación.
+    incidente = None
     try:
-        incidentes_store.registrar(
+        incidente = incidentes_store.registrar(
             session_id,
             resultado_modelo,
             resultado_moderacion
@@ -323,9 +327,19 @@ def analizar(
     # DEVOLVER RESULTADOS
     # ==========================================
 
+    # incidente_id: solo si este análisis generó una sanción (restricción)
+    # nueva, que es lo único apelable. Permite al frontend relacionar el
+    # análisis con la apelación de su propia sesión (GET /api/apelaciones
+    # ya devuelve incidente_id). No se crea nada nuevo al consultarlo.
     return {
         **resultado_modelo,
-        "moderacion": resultado_moderacion
+        "moderacion": resultado_moderacion,
+        "incidente_id": (
+            incidente.id
+            if incidente is not None
+            and incidente.estado_moderacion == "RESTRINGIDO"
+            else None
+        ),
     }
 
 

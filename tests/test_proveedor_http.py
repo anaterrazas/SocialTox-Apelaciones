@@ -42,7 +42,8 @@ from tests.test_cliente_anthropic import (
 
 RUTA = "/api/apelaciones/orientar"
 USO = "/api/moderador/proveedor-llm/uso"
-TRES = ("obtener_apelacion", "obtener_incidente", "reevaluar_comentario")
+TRES = ("obtener_apelacion", "obtener_incidente", "reevaluar_comentario",
+        "obtener_historial_sesion", "consultar_politica_sancion")  # el caso exige las 5
 main = None
 
 

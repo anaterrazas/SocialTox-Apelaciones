@@ -29,7 +29,7 @@ import re
 from dataclasses import dataclass, field
 from enum import Enum
 from functools import partial
-from typing import Any, Callable, Mapping, Sequence
+from typing import Any, Callable, Mapping, Optional, Sequence
 
 from pydantic import BaseModel
 
@@ -94,7 +94,46 @@ class HerramientaNoPermitidaError(ErrorHerramienta):
     pass
 
 
+# Códigos de error de herramienta (los ve el servidor en la traza; nunca
+# incluyen valores aportados por el modelo).
+ERROR_ARGUMENTOS_NO_ADMITIDOS = "ARGUMENTOS_NO_ADMITIDOS"
+ERROR_ARGUMENTOS_INVALIDOS = "ARGUMENTOS_INVALIDOS"
+ERROR_HERRAMIENTA_DESCONOCIDA = "HERRAMIENTA_DESCONOCIDA"
+ERROR_EJECUCION = "ERROR_EJECUCION"
+
+_PATRON_NOMBRE_ARGUMENTO = re.compile(r"^[A-Za-z_][A-Za-z0-9_]{0,39}$")
+MAX_ARGUMENTOS_REGISTRADOS = 5
+
+
+def nombres_seguros(nombres: Any) -> tuple:
+    """Nombres de argumentos aptos para la traza: solo identificadores simples
+    (máx. 5). Nunca valores; cualquier otra clave se descarta."""
+    seguros = []
+    for nombre in nombres:
+        if isinstance(nombre, str) and _PATRON_NOMBRE_ARGUMENTO.match(nombre):
+            seguros.append(nombre)
+        if len(seguros) >= MAX_ARGUMENTOS_REGISTRADOS:
+            break
+    return tuple(seguros)
+
+
+def contar_descartados(nombres: Any) -> int:
+    """Cuántos nombres rechazados NO son aptos para la traza (ver
+    nombres_seguros). Solo un número: sin nombres ni valores."""
+    return sum(
+        1
+        for nombre in nombres
+        if not (isinstance(nombre, str) and _PATRON_NOMBRE_ARGUMENTO.match(nombre))
+    )
+
+
 class ParametrosInvalidosError(ErrorHerramienta):
+    """Argumentos rechazados. ``argumentos`` son solo NOMBRES (nunca valores)."""
+
+    def __init__(self, mensaje: str, *, codigo: str = "", argumentos: Sequence = ()) -> None:
+        super().__init__(mensaje)
+        self.codigo = codigo or ERROR_ARGUMENTOS_INVALIDOS
+        self.argumentos = tuple(argumentos)
     pass
 
 
@@ -134,10 +173,19 @@ class Herramienta:
             raise HerramientaInvalidaError("Parámetro requerido no declarado.")
 
     def a_api(self) -> dict:
-        """Definición en formato JSON Schema (sin propiedades adicionales)."""
+        """Definición en formato JSON Schema (sin propiedades adicionales).
+
+        ``strict: True`` (strict tool use de Anthropic, sin cabecera beta):
+        el proveedor garantiza que la entrada de cada llamada valida
+        exactamente contra ``input_schema``; para las herramientas sin
+        parámetros eso significa ``{}``. Es una garantía ADICIONAL: el
+        servidor sigue validando la entrada en ``_validar`` (nunca se confía
+        solo en el proveedor).
+        """
         return {
             "name": self.nombre,
             "description": self.descripcion,
+            "strict": True,
             "input_schema": {
                 "type": "object",
                 "properties": {k: dict(v) for k, v in self.parametros.items()},
@@ -152,7 +200,10 @@ class Herramienta:
         if not self.parametros:
             if entrada:
                 raise ParametrosInvalidosError(
-                    f"La herramienta '{self.nombre}' no admite argumentos."
+                    f"La herramienta '{self.nombre}' no admite argumentos: "
+                    "vuelve a llamarla con un objeto vacío {}.",
+                    codigo=ERROR_ARGUMENTOS_NO_ADMITIDOS,
+                    argumentos=sorted(entrada, key=str),
                 )
             return {}
 
@@ -161,7 +212,9 @@ class Herramienta:
             raise ParametrosInvalidosError(
                 "Argumentos no admitidos: "
                 + ", ".join(_etiqueta(e) for e in extra[:5])
-                + "."
+                + ".",
+                codigo=ERROR_ARGUMENTOS_NO_ADMITIDOS,
+                argumentos=extra,
             )
         faltan = [n for n in self.requeridos if n not in entrada]
         if faltan:
@@ -276,17 +329,48 @@ class RegistroHerramientas:
 
     def ejecutar(self, nombre: Any, entrada: Any) -> tuple[str, bool]:
         """Ejecuta una herramienta. Devuelve (texto, es_error). Nunca lanza."""
+        resultado = self.ejecutar_detallado(nombre, entrada)
+        return resultado.texto, resultado.es_error
+
+    def ejecutar_detallado(self, nombre: Any, entrada: Any) -> "ResultadoHerramienta":
+        """Como ``ejecutar``, con el código de error y los NOMBRES de los
+        argumentos rechazados (para la traza del servidor). Nunca lanza."""
         if not isinstance(nombre, str) or nombre not in self._por_nombre:
             disponibles = ", ".join(self._por_nombre)
-            return f"La herramienta solicitada no existe. Disponibles: {disponibles}.", True
+            return ResultadoHerramienta(
+                f"La herramienta solicitada no existe. Disponibles: {disponibles}.",
+                True,
+                ERROR_HERRAMIENTA_DESCONOCIDA,
+            )
         try:
-            return self._por_nombre[nombre].ejecutar(entrada), False
+            return ResultadoHerramienta(self._por_nombre[nombre].ejecutar(entrada), False)
+        except ParametrosInvalidosError as error:
+            return ResultadoHerramienta(
+                str(error),
+                True,
+                error.codigo,
+                nombres_seguros(error.argumentos),
+                contar_descartados(error.argumentos),
+            )
         except ErrorHerramienta as error:
-            return str(error), True
+            return ResultadoHerramienta(str(error), True, ERROR_EJECUCION)
         except Exception as error:  # nunca se filtra el detalle al modelo
             logger.error(
                 "Fallo inesperado en la herramienta %s (%s)",
                 nombre,
                 type(error).__name__,
             )
-            return "Error interno al ejecutar la herramienta.", True
+            return ResultadoHerramienta(
+                "Error interno al ejecutar la herramienta.", True, ERROR_EJECUCION
+            )
+
+
+@dataclass(frozen=True)
+class ResultadoHerramienta:
+    texto: str
+    es_error: bool
+    codigo_error: Optional[str] = None
+    argumentos_rechazados: tuple = ()
+    # Claves rechazadas que NO son identificadores simples (vacías, con
+    # tildes, guiones, símbolos...): solo se cuentan, nunca se registran.
+    argumentos_descartados: int = 0

@@ -16,7 +16,16 @@ ENV = {
     "SOCIALTOX_SESSION_SECRET": "secreto-de-sesion-para-pruebas-" + "z" * 8,
     "SOCIALTOX_MODERATOR_TOKEN": TOKEN,
     "SOCIALTOX_MODERATOR_ID": "mod-integracion",
+    "SOCIALTOX_MODERATOR_PASSWORD": "password-de-prueba-integracion",
 }
+
+# Únicas rutas bajo /api/moderador que NO exigen autorización previa (Etapa 4D):
+# el login y el logout no pueden exigir una sesión. Se protegen con Origin
+# obligatorio, JSON, CSRF y límite de intentos (tests/test_sesion_moderador.py).
+# Lista CERRADA: añadir otra ruta aquí exige justificarlo.
+RUTAS_PUBLICAS_MODERADOR = frozenset(
+    {("POST", "/api/moderador/sesion"), ("DELETE", "/api/moderador/sesion")}
+)
 NOMBRE_MODELO = "src.models.offendes_moderacion"
 _stub_instalado = False
 main = None
@@ -83,10 +92,11 @@ class TestIntegracion(unittest.TestCase):
         self.assertEqual(detalle.json()["incidente"]["comentario"], "dos")
 
         r = self.moderador.post(
-            f"/api/moderador/apelaciones/{id_}/aprobar", headers=AUTH
+            f"/api/moderador/apelaciones/{id_}/resolucion", headers=AUTH,
+            json={"decision": "APROBADA", "justificacion": "Revisado por el moderador."},
         )
         self.assertEqual(r.status_code, 200)
-        self.assertEqual(r.json()["estado"], "APROBADA")
+        self.assertEqual(r.json()["apelacion"]["estado"], "APROBADA")
 
         sesion = self.usuario.get("/api/sesion").json()
         self.assertEqual(sesion["estado"], "ACTIVO")
@@ -100,7 +110,8 @@ class TestIntegracion(unittest.TestCase):
         self.analizar("dos")
         id_ = self.usuario.post("/api/apelaciones", json={"motivo": "m"}).json()["id"]
         r = self.moderador.post(
-            f"/api/moderador/apelaciones/{id_}/rechazar", headers=AUTH
+            f"/api/moderador/apelaciones/{id_}/resolucion", headers=AUTH,
+            json={"decision": "RECHAZADA", "justificacion": "Revisado por el moderador."},
         )
         self.assertEqual(r.status_code, 200)
         sesion = self.usuario.get("/api/sesion").json()
@@ -140,6 +151,8 @@ def rutas_moderador_sin_proteccion(app):
         url = path.replace("{", "").replace("}", "")  # parámetros de ruta
         for metodo in operaciones:
             if metodo not in ("get", "post", "put", "patch", "delete"):
+                continue
+            if (metodo.upper(), path) in RUTAS_PUBLICAS_MODERADOR:
                 continue
             encontrados += 1
             respuesta = cliente.request(metodo.upper(), url, json={})
@@ -187,6 +200,19 @@ class TestProteccionRutasModerador(unittest.TestCase):
         self.assertEqual(
             sin_proteccion, [("GET", "/api/moderador/nueva/{identificador}", 200)]
         )
+
+    def test_las_excepciones_publicas_existen_y_no_dan_acceso(self):
+        paths = main.app.openapi()["paths"]
+        publicadas = {
+            (m.upper(), p) for p, ops in paths.items() for m in ops
+            if (m.upper(), p) in RUTAS_PUBLICAS_MODERADOR
+        }
+        self.assertEqual(publicadas, RUTAS_PUBLICAS_MODERADOR)
+        cliente = TestClient(main.app)
+        # Sin Origin autorizado ni contraseña: nada se concede.
+        self.assertEqual(cliente.post("/api/moderador/sesion", json={}).status_code, 403)
+        self.assertEqual(cliente.delete("/api/moderador/sesion").status_code, 403)
+        self.assertNotIn("set-cookie", cliente.post("/api/moderador/sesion", json={}).headers)
 
     def test_las_rutas_publicas_no_se_consideran_administrativas(self):
         paths = main.app.openapi()["paths"]

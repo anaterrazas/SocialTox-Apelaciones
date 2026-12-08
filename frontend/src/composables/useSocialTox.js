@@ -7,6 +7,7 @@ import {
   MUESTRAS_DATASET,
 } from '../utils/datasetOffendES'
 import { EJEMPLO_LOTE_DATOS } from '../utils/metricasData'
+import { crearSolicitarAPI } from '../utils/clienteApi'
 
 export function useSocialTox() {
   // --- ESTADO GENERAL Y NAVEGACIÓN ---
@@ -188,39 +189,15 @@ export function useSocialTox() {
   const filtroHistorial = ref('TODOS')
 
   // Cookies de sesión compartidas entre las solicitudes al mismo backend.
-  async function solicitarAPI(ruta, opciones = {}) {
-    let respuesta
-    try {
-      respuesta = await fetch(`${API_URL}${ruta}`, {
-        ...opciones,
-        credentials: 'include',
-        signal: AbortSignal.timeout(30000),
-      })
-    } catch (err) {
-      apiConectada.value = false
-      throw new Error(
-        err.name === 'TimeoutError'
-          ? 'El servidor tardó demasiado. Comprueba el estado de sesión antes de reintentar.'
-          : 'No se pudo conectar con FastAPI. Comprueba que funcione en http://localhost:8001.',
-      )
-    }
-    apiConectada.value = respuesta.status < 500
-    const datos = await respuesta.json().catch(() => null)
-    if (respuesta.status === 429) {
-      if (datos?.detail && typeof datos.detail === 'object')
-        actualizarRestriccion({ ...datos.detail, estado: 'RESTRINGIDO' })
-      throw new Error(datos?.detail?.mensaje || 'Tienes una restricción activa.')
-    }
-    if (!respuesta.ok) {
-      throw new Error(
-        typeof datos?.detail === 'string'
-          ? datos.detail
-          : datos?.detail?.mensaje || `El backend respondió con error ${respuesta.status}.`,
-      )
-    }
-    if (!datos) throw new Error('La API no devolvió una respuesta JSON válida.')
-    return datos
-  }
+  // Opciones adicionales (ver utils/clienteApi.js): tratar429ComoRestriccion,
+  // devolverDetalle y timeoutMs. Sin ellas, el comportamiento es el de siempre.
+  const solicitarAPI = crearSolicitarAPI({
+    apiUrl: API_URL,
+    alCambiarConexion: (conectado) => {
+      apiConectada.value = conectado
+    },
+    alRestriccion: (datos) => actualizarRestriccion(datos),
+  })
 
   async function verificarSesionBackend() {
     if (!promesaSesion) {
@@ -308,6 +285,9 @@ export function useSocialTox() {
       categoria: resultado.categoria,
       probabilidad: resultado.probabilidad,
       estadoMod: mod.estado,
+      // Solo si este análisis generó una sanción nueva (apelable). Sirve para
+      // relacionarlo con su apelación; no se muestra al usuario.
+      incidenteId: typeof pred.incidente_id === 'string' && pred.incidente_id ? pred.incidente_id : null,
     })
     return resultado
   }

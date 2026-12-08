@@ -90,7 +90,7 @@ class TestAprobar(Base):
         self.ms.registrar_advertencia_vulgaridad("s1")
         a = self.pendiente("s1")
         self.pendiente("s2")
-        r = self.ap.aprobar(a.id, "mod-1")
+        r = self.ap.aprobar(a.id, "mod-1", "Justificación de prueba.")
         self.assertEqual(r.estado, APROBADA)
         self.assertEqual(r.moderador_id, "mod-1")
         self.assertIsNotNone(r.fecha_resolucion)
@@ -101,41 +101,41 @@ class TestAprobar(Base):
 
     def test_aprobar_dos_veces(self):
         a = self.pendiente()
-        self.ap.aprobar(a.id, "mod")
+        self.ap.aprobar(a.id, "mod", "Justificación de prueba.")
         with self.assertRaises(ApelacionYaResueltaError):
-            self.ap.aprobar(a.id, "mod")
+            self.ap.aprobar(a.id, "mod", "Justificación de prueba.")
 
     def test_aprobar_rechazada(self):
         a = self.pendiente()
-        self.ap.resolver(a.id, RECHAZADA, "mod")
+        self.ap.resolver(a.id, RECHAZADA, "mod", "Justificación de prueba.")
         with self.assertRaises(ApelacionYaResueltaError):
-            self.ap.aprobar(a.id, "mod")
+            self.ap.aprobar(a.id, "mod", "Justificación de prueba.")
         self.assertIsNotNone(self.ms.obtener_restriccion("s1"))
 
     def test_resolver_ya_no_admite_aprobada(self):
         a = self.pendiente()
         with self.assertRaises(DecisionInvalidaError):
-            self.ap.resolver(a.id, APROBADA, "mod")
+            self.ap.resolver(a.id, APROBADA, "mod", "Justificación de prueba.")
         self.assertEqual(self.ap.obtener(a.id).estado, PENDIENTE)
         self.assertIsNotNone(self.ms.obtener_restriccion("s1"))
 
     def test_validaciones(self):
         a = self.pendiente()
         with self.assertRaises(ApelacionNoEncontradaError):
-            self.ap.aprobar("no-existe", "mod")
+            self.ap.aprobar("no-existe", "mod", "Justificación de prueba.")
         for malo in ("", "  ", None, "x" * 129):
             with self.assertRaises(IdentificadorInvalidoError):
-                self.ap.aprobar(malo, "mod")
+                self.ap.aprobar(malo, "mod", "Justificación de prueba.")
         for malo in ("", "  ", None, "m" * 101):
             with self.assertRaises(DecisionInvalidaError):
-                self.ap.aprobar(a.id, malo)
+                self.ap.aprobar(a.id, malo, "Justificación de prueba.")
         self.assertEqual(self.ap.obtener(a.id).estado, PENDIENTE)
 
     def test_expirada_por_vencimiento(self):
         a = self.pendiente()
         self.ms.aplicar_restriccion("s1", -1)
         with self.assertRaises(ApelacionExpiradaError):
-            self.ap.aprobar(a.id, "mod")
+            self.ap.aprobar(a.id, "mod", "Justificación de prueba.")
         e = self.ap.obtener(a.id)
         self.assertEqual(e.estado, EXPIRADA)
         self.assertIsNone(e.moderador_id)
@@ -144,14 +144,14 @@ class TestAprobar(Base):
         a = self.pendiente()
         self.ms.levantar_restriccion("s1")
         with self.assertRaises(ApelacionExpiradaError):
-            self.ap.aprobar(a.id, "mod")
+            self.ap.aprobar(a.id, "mod", "Justificación de prueba.")
         self.assertEqual(self.ap.obtener(a.id).estado, EXPIRADA)
 
     def test_restriccion_reemplazada_sobrevive(self):
         a = self.pendiente(minutos=5)
         nueva = self.ms.aplicar_restriccion("s1", 15)  # sin incidente nuevo
         with self.assertRaises(ApelacionExpiradaError):
-            self.ap.aprobar(a.id, "mod")
+            self.ap.aprobar(a.id, "mod", "Justificación de prueba.")
         self.assertEqual(self.ms.obtener_restriccion("s1"), nueva)
         self.assertEqual(self.ap.obtener(a.id).estado, EXPIRADA)
 
@@ -160,7 +160,7 @@ class TestAprobar(Base):
         self.restringir("s1", n=3, minutos=15)
         nueva = self.ms.obtener_restriccion("s1")
         with self.assertRaises(ApelacionExpiradaError):
-            self.ap.aprobar(a.id, "mod")
+            self.ap.aprobar(a.id, "mod", "Justificación de prueba.")
         self.assertEqual(self.ms.obtener_restriccion("s1"), nueva)
 
     def test_incidente_sin_fecha_fin_no_levanta(self):
@@ -169,7 +169,7 @@ class TestAprobar(Base):
         self.ms.aplicar_restriccion("s1", 15)
         self.restringir("s1", n=3, minutos=20)
         with self.assertRaises(ApelacionExpiradaError):
-            self.ap.aprobar(a.id, "mod")
+            self.ap.aprobar(a.id, "mod", "Justificación de prueba.")
         self.assertIsNotNone(self.ms.obtener_restriccion("s1"))
 
     def test_aprobaciones_concurrentes(self):
@@ -178,7 +178,7 @@ class TestAprobar(Base):
 
         def aprobar(i):
             try:
-                ok.append(self.ap.aprobar(a.id, f"mod{i}"))
+                ok.append(self.ap.aprobar(a.id, f"mod{i}", "Justificación de prueba."))
             except ApelacionYaResueltaError:
                 fallos.append(1)
 
@@ -211,7 +211,7 @@ class TestAprobar(Base):
 
             def aprobar():
                 try:
-                    ap.aprobar(a.id, "mod")
+                    ap.aprobar(a.id, "mod", "Justificación de prueba.")
                 except ApelacionExpiradaError:
                     pass
 
@@ -321,7 +321,7 @@ class TestVentanaCritica(unittest.TestCase):
         bitacora.clear()
 
         try:
-            ap.aprobar(apelacion.id, "mod")
+            ap.aprobar(apelacion.id, "mod", "Justificación de prueba.")
             excepcion = None
         except ApelacionExpiradaError as error:
             excepcion = error

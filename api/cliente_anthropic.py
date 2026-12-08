@@ -334,6 +334,8 @@ class ClienteAnthropic(ClienteLLM):
     """Adaptador del SDK oficial. El SDK se inyecta (``sdk``): las pruebas
     pasan un doble sin red; ``api.proveedor_llm`` pasa el real."""
 
+    proveedor = "anthropic"
+
     def __init__(
         self,
         *,

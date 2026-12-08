@@ -63,8 +63,10 @@ def ev(observacion, campo, valor):
 
 
 def turno_completo():
+    # Incluye historial y política: el caso (2.ª infracción, 5 min) los exige.
     return respuesta_con_herramientas(
-        ("obtener_apelacion", {}), ("obtener_incidente", {}), ("reevaluar_comentario", {})
+        ("obtener_apelacion", {}), ("obtener_incidente", {}), ("reevaluar_comentario", {}),
+        ("obtener_historial_sesion", {}), ("consultar_politica_sancion", {}),
     )
 
 
@@ -307,10 +309,10 @@ class TestHttp(Base):
     def test_7_apelacion_no_pendiente_responde_409(self):
         casos = {}
         a, _, _ = self.crear_apelacion(sid="s-aprobada")
-        self.ap.aprobar(a.id, MODERADOR)
+        self.ap.aprobar(a.id, MODERADOR, "Justificación de prueba.")
         casos["APROBADA"] = a
         b, _, _ = self.crear_apelacion(sid="s-rechazada")
-        self.ap.resolver(b.id, "RECHAZADA", MODERADOR)
+        self.ap.resolver(b.id, "RECHAZADA", MODERADOR, "Justificación de prueba.")
         casos["RECHAZADA"] = b
         c, _, _ = self.crear_apelacion(sid="s-expirada")
         self.ms.levantar_restriccion("s-expirada")  # la restricción deja de estar vigente
@@ -495,7 +497,8 @@ class TestHttp(Base):
         meta = datos["resultado"]["metadatos"]
         self.assertEqual(meta["ruta"], {"accion": "ANALIZAR", "triaje_con_modelo": False})
         self.assertEqual([t["herramienta"] for t in meta["traza_herramientas"]],
-                         ["obtener_apelacion", "obtener_incidente", "reevaluar_comentario"])
+                         ["obtener_apelacion", "obtener_incidente", "reevaluar_comentario",
+                          "obtener_historial_sesion", "consultar_politica_sancion"])
         self.assertEqual(meta["iteraciones"], 2)
         for intento in datos["intentos"]:
             self.assertNotIn("id", intento)
@@ -634,9 +637,11 @@ class TestSeguridadDelAgente(Base):
         self.servicio._config = None
         antes = self.estado_stores()
         r = self.analizar(apelacion.id)
-        # El modelo insiste en operaciones inexistentes: supera la tolerancia y el análisis falla.
+        # El modelo pide 6 operaciones inexistentes tras 5 consultas: el turno se
+        # procesa entero (primer turno con errores) y la 11.ª llamada supera el
+        # límite de 10 llamadas: el análisis falla sin ejecutar nada.
         self.assertEqual(r.status_code, 502)
-        self.assertEqual(r.json()["detail"]["codigo_error"], "USO_INDEBIDO_HERRAMIENTAS")
+        self.assertEqual(r.json()["detail"]["codigo_error"], "LIMITE_LLAMADAS_HERRAMIENTAS")
         self.assertSigueIntacta(apelacion, antes)
         definiciones = {h["name"] for h in self.cliente.llamadas[0]["herramientas"]}
         self.assertFalse(definiciones & {"aprobar_apelacion", "levantar_restriccion", "registrar_infraccion"})
@@ -717,19 +722,20 @@ class TestSeguridadDelAgente(Base):
         # Un análisis previo no altera la aprobación: solo el moderador resuelve.
         self.assertEqual(self.analizar(a.id).status_code, 200)
         self.assertEqual(self.ap._por_id[a.id].estado, "PENDIENTE")
-        aprobada = self.http.post(f"{BASE}/{a.id}/aprobar", headers=AUTH)
+        aprobada = self.http.post(f"{BASE}/{a.id}/resolucion", headers=AUTH, json={"decision": "APROBADA", "justificacion": "Revisado por el moderador."})
         self.assertEqual(aprobada.status_code, 200)
-        self.assertEqual(aprobada.json()["estado"], "APROBADA")
+        self.assertEqual(aprobada.json()["apelacion"]["estado"], "APROBADA")
         self.assertIsNone(self.ms.restricciones.get("s-a"))  # la aprobación sí levanta la restricción
         self.assertEqual(self.ms.obtener_infracciones("s-a"), 2)  # contadores intactos
-        rechazada = self.http.post(f"{BASE}/{b.id}/rechazar", headers=AUTH)
+        rechazada = self.http.post(f"{BASE}/{b.id}/resolucion", headers=AUTH, json={"decision": "RECHAZADA", "justificacion": "Revisado por el moderador."})
         self.assertEqual(rechazada.status_code, 200)
-        self.assertEqual(rechazada.json()["estado"], "RECHAZADA")
+        self.assertEqual(rechazada.json()["apelacion"]["estado"], "RECHAZADA")
         self.assertIsNotNone(self.ms.restricciones.get("s-b"))
         # Una vez resuelta, ya no se analiza.
         self.assertEqual(self.analizar(a.id).status_code, 409)
         # Sin token siguen cerradas.
         self.assertEqual(self.http.post(f"{BASE}/{b.id}/aprobar").status_code, 401)
+        self.assertEqual(self.http.post(f"{BASE}/{b.id}/resolucion", json={"decision": "APROBADA", "justificacion": "Revisado por el moderador."}).status_code, 401)
         self.assertEqual(self.http.get(BASE).status_code, 401)
 
     def test_15_el_contrato_de_las_rutas_existentes_no_cambio(self):

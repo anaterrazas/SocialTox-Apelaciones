@@ -14,12 +14,18 @@ from starlette.middleware.sessions import SessionMiddleware
 from api.apelaciones_store import ApelacionesStore
 from api.incidentes_store import IncidentesStore
 from api.moderation_store import ModerationStore
+from api.auditoria_apelaciones import RegistroAuditoria
 from api.rutas_apelaciones import (
     obtener_apelaciones_store,
     obtener_incidentes_store,
+    obtener_registro_auditoria,
     router_moderador,
     router_usuario,
 )
+from api.rutas_resolucion import router_resolucion
+
+# Etapa 4F: se resuelve solo en POST .../resolucion, con justificación.
+JUSTIFICACION = "Decisión del moderador tras revisar el caso."
 
 TOKEN = "tok-" + "abcdefghij" * 4  # 44 caracteres
 MODERADOR = "mod-servidor"
@@ -44,8 +50,11 @@ class Base(unittest.TestCase):
         app.add_middleware(SessionMiddleware, secret_key="secreto-de-prueba")
         app.include_router(router_usuario)
         app.include_router(router_moderador)
+        app.include_router(router_resolucion)
+        self.registro = RegistroAuditoria()
         app.dependency_overrides[obtener_apelaciones_store] = lambda: self.ap
         app.dependency_overrides[obtener_incidentes_store] = lambda: self.inc
+        app.dependency_overrides[obtener_registro_auditoria] = lambda: self.registro
 
         @app.get("/test/sesion")
         def sesion(request: Request):  # equivale a obtener_session_id de main
@@ -87,15 +96,17 @@ class Base(unittest.TestCase):
         self.assertEqual(r.status_code, 201)
         return r.json()["id"]
 
-    def aprobar(self, id_, **kw):
+    def resolver(self, id_, decision, json=None, **kw):
+        cuerpo = {"decision": decision, "justificacion": JUSTIFICACION, **(json or {})}
         return self.moderador.post(
-            f"/api/moderador/apelaciones/{id_}/aprobar", headers=AUTH, **kw
+            f"/api/moderador/apelaciones/{id_}/resolucion", headers=AUTH, json=cuerpo, **kw
         )
 
+    def aprobar(self, id_, **kw):
+        return self.resolver(id_, "APROBADA", **kw)
+
     def rechazar(self, id_, **kw):
-        return self.moderador.post(
-            f"/api/moderador/apelaciones/{id_}/rechazar", headers=AUTH, **kw
-        )
+        return self.resolver(id_, "RECHAZADA", **kw)
 
 
 class TestAutorizacion(Base):
@@ -213,21 +224,26 @@ class TestAutorizacion(Base):
 
     def test_moderador_id_del_cliente_se_ignora(self):
         id_ = self.crear_pendiente()
+        # En el cuerpo se rechaza (campos extra prohibidos) y nada cambia.
         r = self.rechazar(
             id_,
             json={"moderador_id": "intruso"},
         )
+        self.assertEqual(r.status_code, 422)
+        self.assertEqual(self.ap.obtener(id_).estado, "PENDIENTE")
+        r = self.rechazar(id_)
         self.assertEqual(r.status_code, 200)
-        self.assertEqual(r.json()["moderador_id"], MODERADOR)
-        # También por query y cabecera.
+        self.assertEqual(r.json()["apelacion"]["moderador_id"], MODERADOR)
+        # Por query y cabecera se ignora.
         id2 = self.nueva_pendiente_en("otra")
         r = self.moderador.post(
-            f"/api/moderador/apelaciones/{id2}/aprobar?moderador_id=intruso",
+            f"/api/moderador/apelaciones/{id2}/resolucion?moderador_id=intruso",
             headers={**AUTH, "X-Moderador-Id": "intruso"},
-            json={"moderador_id": "intruso"},
+            json={"decision": "APROBADA", "justificacion": JUSTIFICACION},
         )
         self.assertEqual(r.status_code, 200)
-        self.assertEqual(r.json()["moderador_id"], MODERADOR)
+        self.assertEqual(r.json()["apelacion"]["moderador_id"], MODERADOR)
+        self.assertEqual(r.json()["decision"]["moderador_id"], MODERADOR)
 
     def nueva_pendiente_en(self, etiqueta):
         cliente = TestClient(self.app)
@@ -339,12 +355,16 @@ class TestUsuario(Base):
         self.assertEqual(otro.get("/api/apelaciones").json(), [])
         self.assertEqual(TestClient(self.app).get("/api/apelaciones").json(), [])
 
-    def test_usuario_no_ve_resolucion_del_moderador(self):
+    def test_usuario_ve_la_justificacion_pero_no_el_moderador(self):
+        # Antes de esta etapa el DTO del usuario NO incluía la justificación;
+        # ahora la muestra (texto exacto registrado), sin identificar al moderador.
         id_ = self.crear_pendiente()
         self.rechazar(id_)
         cuerpo = self.usuario.get(f"/api/apelaciones/{id_}").json()
         self.assertEqual(cuerpo["estado"], "RECHAZADA")
+        self.assertEqual(cuerpo["justificacion"], JUSTIFICACION)
         self.assertNotIn("moderador_id", cuerpo)
+        self.assertNotIn("session_id", cuerpo)
 
 
 class TestModerador(Base):
@@ -398,8 +418,8 @@ class TestModerador(Base):
         fin = self.ms.obtener_restriccion(self.sid)
         r = self.rechazar(id_)
         self.assertEqual(r.status_code, 200)
-        self.assertEqual(r.json()["estado"], "RECHAZADA")
-        self.assertEqual(r.json()["moderador_id"], MODERADOR)
+        self.assertEqual(r.json()["apelacion"]["estado"], "RECHAZADA")
+        self.assertEqual(r.json()["apelacion"]["moderador_id"], MODERADOR)
         self.assertEqual(self.ms.obtener_restriccion(self.sid), fin)
         self.assertEqual(self.ms.obtener_infracciones(self.sid), 1)
         self.assertEqual(self.ms.obtener_advertencias_vulgaridad(self.sid), 1)
@@ -416,8 +436,8 @@ class TestModerador(Base):
 
         r = self.aprobar(id_)
         self.assertEqual(r.status_code, 200)
-        self.assertEqual(r.json()["estado"], "APROBADA")
-        self.assertEqual(r.json()["moderador_id"], MODERADOR)
+        self.assertEqual(r.json()["apelacion"]["estado"], "APROBADA")
+        self.assertEqual(r.json()["apelacion"]["moderador_id"], MODERADOR)
         self.assertIsNone(self.ms.obtener_restriccion(self.sid))
         self.assertEqual(self.ms.obtener_restriccion(sid2), fin2)
         self.assertEqual(self.ms.obtener_infracciones(self.sid), 2)
@@ -479,7 +499,9 @@ class TestModerador(Base):
             cliente = TestClient(self.app)
             codigos.append(
                 cliente.post(
-                    f"/api/moderador/apelaciones/{id_}/aprobar", headers=AUTH
+                    f"/api/moderador/apelaciones/{id_}/resolucion",
+                    headers=AUTH,
+                    json={"decision": "APROBADA", "justificacion": JUSTIFICACION},
                 ).status_code
             )
 
@@ -493,17 +515,19 @@ class TestModerador(Base):
         id_ = self.crear_pendiente()
         codigos = []
 
-        def llamar(accion):
+        def llamar(decision):
             cliente = TestClient(self.app)
             codigos.append(
                 cliente.post(
-                    f"/api/moderador/apelaciones/{id_}/{accion}", headers=AUTH
+                    f"/api/moderador/apelaciones/{id_}/resolucion",
+                    headers=AUTH,
+                    json={"decision": decision, "justificacion": JUSTIFICACION},
                 ).status_code
             )
 
         hilos = [
             threading.Thread(target=llamar, args=(a,))
-            for a in ("aprobar", "rechazar")
+            for a in ("APROBADA", "RECHAZADA")
         ]
         [h.start() for h in hilos]
         [h.join(timeout=30) for h in hilos]
@@ -512,6 +536,145 @@ class TestModerador(Base):
         self.assertIn(estado, ("APROBADA", "RECHAZADA"))
         restringido = self.ms.obtener_restriccion(self.sid) is not None
         self.assertEqual(restringido, estado == "RECHAZADA")
+
+
+
+class TestHistorialYJustificacion(Base):
+    RUTA = "/api/moderador/apelaciones"
+
+    def resuelta(self, decision, justificacion=JUSTIFICACION):
+        client = TestClient(self.app)
+        sid = client.get("/test/sesion").json()["session_id"]
+        self.restringir(sid)
+        id_ = self.apelar(client=client).json()["id"]
+        r = self.resolver(id_, decision, json={"justificacion": justificacion})
+        self.assertEqual(r.status_code, 200, r.text)
+        return id_, client
+
+    def fijar_resolucion(self, apelacion_id, minutos):
+        from dataclasses import replace
+        from datetime import datetime, timedelta, timezone
+        actual = self.ap._por_id[apelacion_id]
+        self.ap._por_id[apelacion_id] = replace(
+            actual,
+            fecha_resolucion=datetime(2026, 12, 1, tzinfo=timezone.utc) + timedelta(minutes=minutos),
+        )
+
+    # --- Listados -------------------------------------------------------
+    def test_sin_parametro_solo_pendientes_como_antes(self):
+        pendiente = self.crear_pendiente()
+        self.resuelta("RECHAZADA")
+        r = self.moderador.get(self.RUTA, headers=AUTH)
+        self.assertEqual(r.status_code, 200)
+        self.assertEqual([a["id"] for a in r.json()], [pendiente])
+        self.assertEqual(r.json()[0]["estado"], "PENDIENTE")
+        self.assertIsNone(r.json()[0]["justificacion"])
+
+    def test_resueltas_incluye_aprobadas_y_rechazadas_con_justificacion(self):
+        self.crear_pendiente()
+        aprobada, _ = self.resuelta("APROBADA", "Era una cita textual.")
+        rechazada, _ = self.resuelta("RECHAZADA", "Insulto directo a otra persona.")
+        r = self.moderador.get(self.RUTA, params={"estado": "resueltas"}, headers=AUTH)
+        self.assertEqual(r.status_code, 200)
+        por_id = {a["id"]: a for a in r.json()}
+        self.assertEqual(set(por_id), {aprobada, rechazada})
+        self.assertEqual(por_id[aprobada]["estado"], "APROBADA")
+        self.assertEqual(por_id[aprobada]["justificacion"], "Era una cita textual.")
+        self.assertEqual(por_id[rechazada]["estado"], "RECHAZADA")
+        self.assertEqual(por_id[rechazada]["justificacion"], "Insulto directo a otra persona.")
+        for a in por_id.values():
+            self.assertTrue(a["moderador_id"])
+            self.assertIsNotNone(a["fecha_creacion"])
+            self.assertIsNotNone(a["fecha_resolucion"])
+            self.assertNotIn("session_id", a)
+
+    def test_resueltas_orden_descendente_por_fecha_de_resolucion(self):
+        ids = [self.resuelta("RECHAZADA")[0] for _ in range(3)]
+        for minutos, id_ in zip((10, 30, 20), ids):
+            self.fijar_resolucion(id_, minutos)
+        r = self.moderador.get(self.RUTA, params={"estado": "resueltas"}, headers=AUTH)
+        self.assertEqual([a["id"] for a in r.json()], [ids[1], ids[2], ids[0]])
+
+    def test_resueltas_limite_de_100(self):
+        ids = [self.resuelta("RECHAZADA")[0] for _ in range(102)]
+        for minutos, id_ in enumerate(ids):
+            self.fijar_resolucion(id_, minutos)
+        r = self.moderador.get(self.RUTA, params={"estado": "resueltas"}, headers=AUTH)
+        self.assertEqual(len(r.json()), 100)
+        self.assertNotIn(ids[0], [a["id"] for a in r.json()])
+        self.assertNotIn(ids[1], [a["id"] for a in r.json()])
+
+    def test_resueltas_excluye_expiradas(self):
+        client = TestClient(self.app)
+        sid = client.get("/test/sesion").json()["session_id"]
+        self.restringir(sid)
+        expirada = self.apelar(client=client).json()["id"]
+        self.ms.levantar_restriccion(sid)
+        resuelta, _ = self.resuelta("APROBADA")
+        r = self.moderador.get(self.RUTA, params={"estado": "resueltas"}, headers=AUTH)
+        self.assertEqual([a["id"] for a in r.json()], [resuelta])
+        detalle = self.moderador.get(f"{self.RUTA}/{expirada}", headers=AUTH).json()
+        self.assertEqual(detalle["estado"], "EXPIRADA")
+        self.assertIsNone(detalle["justificacion"])  # nunca se inventa
+
+    def test_valor_de_estado_no_admitido_es_422(self):
+        for valor in ("aprobadas", "PENDIENTE", "expiradas", ""):
+            r = self.moderador.get(self.RUTA, params={"estado": valor}, headers=AUTH)
+            self.assertEqual(r.status_code, 422, valor)
+
+    def test_resueltas_exige_autenticacion_de_moderador(self):
+        self.resuelta("RECHAZADA")
+        for headers in (None, {"Authorization": "Bearer " + "z" * 44}):
+            r = self.moderador.get(self.RUTA, params={"estado": "resueltas"}, headers=headers)
+            self.assertEqual(r.status_code, 401)
+            self.assertNotIn(JUSTIFICACION, r.text)
+        # La cookie de sesión de un usuario no da acceso.
+        r = self.usuario.get(self.RUTA, params={"estado": "resueltas"})
+        self.assertEqual(r.status_code, 401)
+
+    # --- Detalle del moderador -------------------------------------------
+    def test_detalle_del_moderador_incluye_la_resolucion(self):
+        id_, _ = self.resuelta("APROBADA", "Era una cita textual.")
+        d = self.moderador.get(f"{self.RUTA}/{id_}", headers=AUTH).json()
+        self.assertEqual(d["estado"], "APROBADA")
+        self.assertEqual(d["justificacion"], "Era una cita textual.")
+        self.assertTrue(d["moderador_id"])
+        self.assertIsNotNone(d["fecha_resolucion"])
+
+    # --- Usuario -------------------------------------------------------------
+    def test_usuario_ve_la_justificacion_en_detalle_e_historial(self):
+        id_, cliente = self.resuelta("APROBADA", "  Era una cita textual.  ")
+        for cuerpo in (cliente.get(f"/api/apelaciones/{id_}").json(),
+                       cliente.get("/api/apelaciones").json()[0]):
+            self.assertEqual(cuerpo["estado"], "APROBADA")
+            self.assertEqual(cuerpo["justificacion"], "Era una cita textual.")  # texto registrado (normalizado)
+            self.assertNotIn("moderador_id", cuerpo)
+            self.assertNotIn("session_id", cuerpo)
+
+    def test_pendiente_sin_justificacion_para_el_usuario(self):
+        id_ = self.crear_pendiente()
+        cuerpo = self.usuario.get(f"/api/apelaciones/{id_}").json()
+        self.assertEqual(cuerpo["estado"], "PENDIENTE")
+        self.assertIsNone(cuerpo["justificacion"])
+
+    def test_expirada_sin_justificacion_para_el_usuario(self):
+        id_ = self.crear_pendiente()
+        self.ms.levantar_restriccion(self.sid)
+        cuerpo = self.usuario.get(f"/api/apelaciones/{id_}").json()
+        self.assertEqual(cuerpo["estado"], "EXPIRADA")
+        self.assertIsNone(cuerpo["justificacion"])
+
+    def test_aislamiento_entre_sesiones(self):
+        id_, propietario = self.resuelta("RECHAZADA", "Texto privado de esta sesión.")
+        otro = TestClient(self.app)
+        otro.get("/test/sesion")
+        r = otro.get(f"/api/apelaciones/{id_}")
+        self.assertEqual(r.status_code, 404)
+        self.assertNotIn("Texto privado", r.text)
+        self.assertEqual(otro.get("/api/apelaciones").json(), [])
+        self.assertEqual(TestClient(self.app).get(f"/api/apelaciones/{id_}").status_code, 404)
+        self.assertEqual(propietario.get(f"/api/apelaciones/{id_}").json()["justificacion"],
+                         "Texto privado de esta sesión.")
 
 
 if __name__ == "__main__":

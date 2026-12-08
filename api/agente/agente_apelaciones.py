@@ -88,6 +88,8 @@ from api.agente.prompts import (
     PROMPT_TRIAJE,
     construir_mensaje_orientacion,
     construir_mensaje_triaje,
+    construir_recordatorio,
+    explicar_motivos,
     envolver_observacion,
     formatear_error_herramienta,
 )
@@ -111,6 +113,38 @@ CODIGO_EVIDENCIA_NO_VERIFICABLE = "EVIDENCIA_NO_VERIFICABLE"
 CODIGO_CLASIFICADOR = "CLASIFICADOR_NO_DISPONIBLE"
 CODIGO_RESULTADO_INVALIDO = "RESULTADO_INVALIDO"
 CODIGO_ERROR_INTERNO = "ERROR_INTERNO"
+
+
+def _registrar_fallo_en_log(codigo: str, traza: list) -> None:
+    """Log de un análisis FALLIDO: código y, por cada llamada fallida, turno,
+    herramienta ("desconocida" si el nombre no existe), código de error y
+    NOMBRES de argumentos rechazados (ya saneados). Si alguna clave rechazada
+    no era un identificador simple, se añade solo su NÚMERO
+    (argumentos_descartados=N): así una lista vacía no oculta que hubo claves.
+    Nunca valores, comentarios ni observaciones."""
+    fallidas = [
+        "turno=%d herramienta=%s codigo=%s argumentos_rechazados=[%s]%s"
+        % (
+            t["iteracion"],
+            t["herramienta"],
+            t["codigo_error"],
+            ",".join(t["argumentos_rechazados"]),
+            (
+                " argumentos_descartados=%d" % t["argumentos_descartados"]
+                if t.get("argumentos_descartados")
+                else ""
+            ),
+        )
+        for t in traza
+        if t["error"]
+    ]
+    logger.warning(
+        "Análisis del agente FALLIDO (%s): %d llamadas a herramientas, %d con error%s",
+        codigo,
+        len(traza),
+        len(fallidas),
+        "".join("; " + f for f in fallidas),
+    )
 
 
 def _codigo_cliente(error: BaseException) -> str:
@@ -147,6 +181,27 @@ LIMITACION_CITAS_OMITIDAS = (
 )
 _MINIMAS_PARA_DECIDIR = frozenset(
     {"obtener_apelacion", "obtener_incidente", HERRAMIENTA_CLASIFICADOR}
+)
+MOTIVO_OBLIGATORIA = "OBLIGATORIA_PARA_DECIDIR"
+_DECISIVAS = ("APROBAR", "RECHAZAR")
+FUNDAMENTOS_INVESTIGACION_INCOMPLETA = (
+    "El servidor no puede respaldar una recomendación de APROBAR o RECHAZAR: "
+    "faltó consultar información que este caso exige (ver limitaciones y "
+    "metadatos). La decisión queda enteramente en manos del moderador."
+)
+# Limitaciones generadas por el SERVIDOR al rebajar a INSUFICIENTE (sustituyen
+# por completo a las redactadas por el modelo).
+LIMITACION_HERRAMIENTA_FALTANTE = (
+    "Investigación incompleta: no se consultó {herramienta}, requerida porque {razones}."
+)
+LIMITACION_TRAS_RECORDATORIO = (
+    "Investigación incompleta: el servidor recordó una vez las consultas "
+    "requeridas y no se realizaron."
+)
+LIMITACION_SIN_MARGEN = (
+    "Investigación incompleta: no quedaba margen en los límites de ejecución "
+    "(iteraciones o llamadas a herramientas) para pedir las consultas "
+    "requeridas; no se envió recordatorio."
 )
 
 
@@ -187,7 +242,11 @@ class ConfigAgente:
 
     max_iteraciones: int = 6  # peticiones al modelo
     max_llamadas_herramientas: int = 10  # ejecuciones/intentos de herramienta
-    max_errores_herramienta: int = 2  # usos indebidos tolerados
+    # Errores de herramienta tolerados DESPUÉS de la primera retroalimentación
+    # (acumulados entre turnos). Ver «Política de errores de herramienta» en
+    # _ciclo: el primer turno con errores está exento, así que el total de
+    # errores del análisis NO queda acotado por este valor.
+    max_errores_herramienta: int = 2
     max_tokens: int = 1024
     max_tokens_triaje: int = 128
 
@@ -462,6 +521,41 @@ class AgenteApelaciones:
     def _ejecutar(
         self, proveedor_fuente: Callable[[], FuenteApelacion], triaje_con_modelo: bool = False
     ) -> dict:
+        traza: list = []
+        try:
+            return self._ciclo(proveedor_fuente, triaje_con_modelo, traza)
+        except _RechazoPrevio:
+            raise  # nada llegó al proveedor: no es un análisis FALLIDO
+        except _Fallo as fallo:
+            _registrar_fallo_en_log(fallo.codigo, traza)
+            raise
+
+    def _ciclo(
+        self,
+        proveedor_fuente: Callable[[], FuenteApelacion],
+        triaje_con_modelo: bool,
+        traza: list,
+    ) -> dict:
+        """Ciclo ReAct.
+
+        Política de errores de herramienta (``max_errores_herramienta`` = M):
+          * Todas las llamadas de un turno se procesan y cada una recibe su
+            resultado o su mensaje de error; el uso indebido se evalúa al
+            TERMINAR el turno, nunca a mitad.
+          * El primer turno que contiene algún error está EXENTO: el modelo
+            aún no ha recibido ninguna retroalimentación. Sus errores se le
+            devuelven y no cuentan para el límite (su máximo lo fija
+            max_llamadas_herramientas).
+          * ``errores_tras_aviso`` acumula, entre turnos, los errores de los
+            turnos POSTERIORES a esa primera retroalimentación. Si supera M,
+            el análisis termina con USO_INDEBIDO_HERRAMIENTAS.
+        Consecuencias: el total de errores del análisis no queda acotado por
+        M; más de M errores en un único turno posterior también superan el
+        acumulado (no hace falta un contador por turno). Ejemplos con M=2:
+        3·1 sigue, 3·2 sigue, 3·3 termina en el 2.º turno, 3·1·1·1 y
+        1·1·1·1 terminan en el 4.º. max_llamadas_herramientas sigue cortando
+        en el acto y max_iteraciones acota los turnos.
+        """
         fuente = proveedor_fuente()
         if not isinstance(fuente, FuenteApelacion):
             raise _Fallo(CODIGO_ERROR_INTERNO)
@@ -471,9 +565,12 @@ class AgenteApelaciones:
 
         mensajes: list = [{"role": "user", "content": MENSAJE_INICIAL}]
         llamadas = 0
-        errores = 0
+        errores_tras_aviso = 0  # errores posteriores a la 1.ª retroalimentación
+        retroalimentado = False  # ¿el modelo ya recibió algún mensaje de error?
         observaciones: dict = {}  # obs_N -> (herramienta, datos JSON)
-        traza: list = []
+        # Requisitos condicionales: los calcula el servidor sobre la instantánea.
+        requisitos = dict(fuente.requisitos_investigacion())
+        recordatorio_enviado = False
 
         for iteracion in range(1, cfg.max_iteraciones + 1):
             try:
@@ -496,10 +593,37 @@ class AgenteApelaciones:
             usos, texto_final = self._validar_respuesta(respuesta)
 
             if not usos:
-                return self._construir_resultado(
+                # Validación completa primero: los fallos existentes (evidencia
+                # no verificable, mínimas sin consultar...) no cambian.
+                resultado = self._construir_resultado(
                     texto_final, observaciones, iteracion, llamadas, traza,
                     triaje_con_modelo,
+                    requisitos=requisitos,
+                    disponibles=registro.nombres(),
+                    recordatorio_enviado=recordatorio_enviado,
                 )
+                degradado = resultado["metadatos"]["recomendacion_propuesta_modelo"] is not None
+                if (
+                    degradado
+                    and not recordatorio_enviado
+                    and self._hay_margen_para_recordatorio(
+                        iteracion, llamadas, self._faltantes(requisitos, observaciones)
+                    )
+                ):
+                    # Un ÚNICO recordatorio: se reenvía la propuesta (es la
+                    # respuesta, no razonamiento) y el aviso fijo del servidor.
+                    recordatorio_enviado = True
+                    mensajes.append({"role": "assistant", "content": texto_final})
+                    mensajes.append(
+                        {
+                            "role": "user",
+                            "content": construir_recordatorio(
+                                self._faltantes(requisitos, observaciones)
+                            ),
+                        }
+                    )
+                    continue
+                return resultado
 
             # Se descarta cualquier texto intermedio (posible razonamiento):
             # solo se reenvían las llamadas a herramientas.
@@ -518,12 +642,14 @@ class AgenteApelaciones:
                 }
             )
             resultados = []
+            errores_turno = 0
             for uso in usos:
                 if llamadas >= cfg.max_llamadas_herramientas:
                     raise _Fallo(CODIGO_LIMITE_LLAMADAS)
                 llamadas += 1
                 registrada = uso.nombre in registro
-                texto, es_error = registro.ejecutar(uso.nombre, uso.entrada)
+                ejecucion = registro.ejecutar_detallado(uso.nombre, uso.entrada)
+                texto, es_error = ejecucion.texto, ejecucion.es_error
 
                 if (
                     uso.nombre == HERRAMIENTA_CLASIFICADOR
@@ -535,7 +661,7 @@ class AgenteApelaciones:
 
                 observacion_id = None
                 if es_error:
-                    errores += 1
+                    errores_turno += 1
                     contenido = formatear_error_herramienta(texto)
                 else:
                     observacion_id = f"obs_{len(observaciones) + 1}"
@@ -547,6 +673,12 @@ class AgenteApelaciones:
                         "herramienta": uso.nombre if registrada else "desconocida",
                         "error": es_error,
                         "observacion": observacion_id,
+                        # Código del servidor y solo NOMBRES de argumentos
+                        # rechazados (nunca sus valores).
+                        "codigo_error": ejecucion.codigo_error,
+                        "argumentos_rechazados": list(ejecucion.argumentos_rechazados),
+                        # Claves no aptas para registrarse: solo su número.
+                        "argumentos_descartados": ejecucion.argumentos_descartados,
                     }
                 )
                 resultados.append(
@@ -557,8 +689,12 @@ class AgenteApelaciones:
                         "is_error": es_error,
                     }
                 )
-                if errores > cfg.max_errores_herramienta:
+            if retroalimentado:
+                errores_tras_aviso += errores_turno
+                if errores_tras_aviso > cfg.max_errores_herramienta:
                     raise _Fallo(CODIGO_USO_INDEBIDO)
+            elif errores_turno:
+                retroalimentado = True  # turno exento: sus errores se devuelven al modelo
             mensajes.append({"role": "user", "content": resultados})
 
         raise _Fallo(CODIGO_LIMITE_ITERACIONES)
@@ -690,6 +826,31 @@ class AgenteApelaciones:
             )
         return verificadas, omitidas
 
+    @staticmethod
+    def _consultadas(observaciones: dict) -> set:
+        """Herramientas con al menos una observación correcta (servidor)."""
+        return {h for h, _ in observaciones.values()}
+
+    def _hay_margen_para_recordatorio(self, iteracion: int, llamadas: int, faltantes) -> bool:
+        """¿Cabe el recordatorio sin provocar un agotamiento de límites?
+
+        Caso más desfavorable tras el recordatorio: el modelo consulta las
+        herramientas pendientes de una en una (una iteración por cada una) y
+        después necesita otra iteración para la respuesta final. Por tanto:
+        - iteraciones libres (max_iteraciones - iteracion) >= pendientes + 1
+        - llamadas libres (max_llamadas_herramientas - llamadas) >= pendientes
+        """
+        pendientes = len(faltantes)
+        cfg = self._config
+        return (
+            cfg.max_iteraciones - iteracion >= pendientes + 1
+            and cfg.max_llamadas_herramientas - llamadas >= pendientes
+        )
+
+    def _faltantes(self, requisitos: Mapping[str, tuple], observaciones: dict) -> dict:
+        consultadas = self._consultadas(observaciones)
+        return {h: m for h, m in requisitos.items() if h not in consultadas}
+
     def _construir_resultado(
         self,
         texto: str,
@@ -698,6 +859,10 @@ class AgenteApelaciones:
         llamadas: int,
         traza: list,
         triaje_con_modelo: bool = False,
+        *,
+        requisitos: Optional[Mapping[str, tuple]] = None,
+        disponibles: tuple = (),
+        recordatorio_enviado: bool = False,
     ) -> dict:
         try:
             rec = RecomendacionAgente.model_validate_json(texto)
@@ -719,13 +884,44 @@ class AgenteApelaciones:
             ):
                 raise _Fallo(CODIGO_SIN_EVIDENCIA)
 
+        requisitos = dict(requisitos or {})
+        consultadas = self._consultadas(observaciones)
+        faltantes = {h: m for h, m in requisitos.items() if h not in consultadas}
+        recomendacion = rec.recomendacion
+        fundamentos = rec.fundamentos
+        limitaciones = list(rec.limitaciones)
+        propuesta_modelo = None
+        if recomendacion in _DECISIVAS and faltantes:
+            # La investigación exigida no se completó: el servidor no respalda
+            # una decisión; se degrada a INSUFICIENTE (no es un fallo técnico).
+            propuesta_modelo = recomendacion
+            recomendacion = "INSUFICIENTE"
+            fundamentos = FUNDAMENTOS_INVESTIGACION_INCOMPLETA
+            # Las limitaciones del modelo se descartan: solo cuenta el estado
+            # real de la ejecución, calculado por el servidor.
+            limitaciones = [
+                LIMITACION_HERRAMIENTA_FALTANTE.format(
+                    herramienta=h, razones=explicar_motivos(m)
+                )
+                for h, m in faltantes.items()
+            ]
+            limitaciones.append(
+                LIMITACION_TRAS_RECORDATORIO if recordatorio_enviado else LIMITACION_SIN_MARGEN
+            )
+        if omitidas:
+            limitaciones.append(LIMITACION_CITAS_OMITIDAS.format(n=omitidas))
+
+        # Metadatos calculados por el SERVIDOR (no por el modelo).
+        requeridas = {h: [MOTIVO_OBLIGATORIA] for h in sorted(_MINIMAS_PARA_DECIDIR)}
+        for h, motivos in requisitos.items():
+            requeridas[h] = list(motivos)
+        orden = list(disponibles) or sorted(consultadas | set(requeridas))
         return {
-            "recomendacion": rec.recomendacion,
-            "fundamentos": rec.fundamentos,
+            "recomendacion": recomendacion,
+            "fundamentos": fundamentos,
             "evidencias": [e.model_dump() for e in verificadas],
             "evidencias_omitidas": omitidas,
-            "limitaciones": list(rec.limitaciones)
-            + ([LIMITACION_CITAS_OMITIDAS.format(n=omitidas)] if omitidas else []),
+            "limitaciones": limitaciones,
             "requiere_decision_humana": True,
             "aviso": AVISO_RESULTADO,
             "metadatos": {
@@ -734,5 +930,13 @@ class AgenteApelaciones:
                 "iteraciones": iteracion,
                 "llamadas_herramientas": llamadas,
                 "traza_herramientas": list(traza),
+                "herramientas_consultadas": [h for h in orden if h in consultadas],
+                "herramientas_no_consultadas": [h for h in orden if h not in consultadas],
+                "herramientas_requeridas": requeridas,
+                "herramientas_requeridas_faltantes": [
+                    h for h in requeridas if h not in consultadas
+                ],
+                "recordatorio_servidor": recordatorio_enviado,
+                "recomendacion_propuesta_modelo": propuesta_modelo,
             },
         }

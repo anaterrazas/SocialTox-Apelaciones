@@ -58,6 +58,21 @@ MAX_LONGITUD_ID = 128
 MAX_LONGITUD_MOTIVO = 1000
 MAX_LONGITUD_MODERADOR = 100
 MAX_APELACIONES_POR_SESION = 50
+MAX_LONGITUD_JUSTIFICACION = 1000
+# Historial del moderador: solo las resoluciones más recientes.
+MAX_RESUELTAS_LISTADO = 100
+ESTADOS_TERMINALES = (APROBADA, RECHAZADA, EXPIRADA)
+
+# Motivo de una EXPIRADA (solo se registra lo que se puede afirmar):
+#   * VENCIDA: la sanción apelada llegó a su fecha_fin; fecha_expiracion es
+#     esa fecha_fin (dato del incidente, no la hora en que se detectó).
+#   * REEMPLAZADA: llegó una sanción posterior; fecha_expiracion es la fecha
+#     del incidente que la reemplazó.
+#   * NO_VIGENTE: la restricción dejó de estar vigente por otra causa (o el
+#     incidente ya no está en el historial limitado): sin fecha_expiracion.
+EXPIRACION_VENCIDA = "RESTRICCION_VENCIDA"
+EXPIRACION_REEMPLAZADA = "RESTRICCION_REEMPLAZADA"
+EXPIRACION_NO_VIGENTE = "RESTRICCION_NO_VIGENTE"
 
 
 class ApelacionError(Exception):
@@ -100,6 +115,10 @@ class DecisionInvalidaError(ApelacionError):
     pass
 
 
+class JustificacionInvalidaError(ApelacionError):
+    """Justificación definitiva vacía, solo espacios, demasiado larga o no texto."""
+
+
 @dataclass(frozen=True)
 class Apelacion:
     id: str
@@ -110,6 +129,14 @@ class Apelacion:
     fecha_creacion: datetime
     fecha_resolucion: Optional[datetime] = None
     moderador_id: Optional[str] = None
+    # Etapa 4F: justificación definitiva del moderador (obligatoria al
+    # resolver; None solo mientras la apelación no está resuelta o expiró).
+    justificacion: Optional[str] = None
+    # Solo en EXPIRADAS (None en el resto). fecha_resolucion de una EXPIRADA
+    # es el momento en que el sistema registró la expiración (evaluación
+    # perezosa); fecha_expiracion es el momento real, si se conoce.
+    motivo_expiracion: Optional[str] = None
+    fecha_expiracion: Optional[datetime] = None
 
 
 class ApelacionesStore:
@@ -191,10 +218,46 @@ class ApelacionesStore:
                 "No hay una restricción activa que se pueda apelar."
             )
 
+    def _causa_expiracion(self, apelacion, ahora) -> tuple[str, Optional[datetime]]:
+        """(motivo, fecha real o None) de una apelación cuya restricción dejó
+        de estar vigente. Solo lectura; debe llamarse con el lock tomado."""
+        incidentes = self._incidentes.historial(apelacion.session_id)  # antiguo -> reciente
+        indice = next(
+            (n for n, i in enumerate(incidentes) if i.id == apelacion.incidente_id), None
+        )
+        if indice is not None:
+            apelado = incidentes[indice]
+            posterior = next(
+                (i for i in incidentes[indice + 1:] if i.estado_moderacion == "RESTRINGIDO"),
+                None,
+            )
+            if posterior is not None:
+                return EXPIRACION_REEMPLAZADA, posterior.fecha_utc
+            fin = apelado.fecha_fin_restriccion
+            if fin is not None and fin <= ahora:
+                return EXPIRACION_VENCIDA, fin
+        return EXPIRACION_NO_VIGENTE, None
+
+    def _expirar(self, apelacion, ahora) -> Apelacion:
+        """Marca EXPIRADA (sin moderador ni justificación). Con el lock tomado."""
+        motivo, fecha = self._causa_expiracion(apelacion, ahora)
+        expirada = replace(
+            apelacion,
+            estado=EXPIRADA,
+            fecha_resolucion=ahora,
+            moderador_id=None,
+            justificacion=None,
+            motivo_expiracion=motivo,
+            fecha_expiracion=fecha,
+        )
+        self._por_id[apelacion.id] = expirada
+        return expirada
+
     def _actualizar(self, apelacion_id) -> Optional[Apelacion]:
         """Devuelve la apelación, pasándola a EXPIRADA si corresponde.
 
-        Debe llamarse con el lock tomado.
+        Debe llamarse con el lock tomado. Una apelación terminal (APROBADA,
+        RECHAZADA o EXPIRADA) nunca cambia de estado aquí.
         """
         apelacion = self._por_id.get(apelacion_id)
         if (
@@ -204,13 +267,7 @@ class ApelacionesStore:
                 apelacion.session_id, apelacion.incidente_id
             )
         ):
-            apelacion = replace(
-                apelacion,
-                estado=EXPIRADA,
-                fecha_resolucion=datetime.now(timezone.utc),
-                moderador_id=None,
-            )
-            self._por_id[apelacion.id] = apelacion
+            apelacion = self._expirar(apelacion, datetime.now(timezone.utc))
         return apelacion
 
     # ------------------------------------------------------------------
@@ -241,6 +298,38 @@ class ApelacionesStore:
         with self._lock:
             return self._actualizar(apelacion_id)
 
+    def restriccion_actual(self, apelacion_id) -> Optional[dict]:
+        """Restricción VIGENTE AHORA en la sesión apelante (solo lectura).
+
+        Distingue la sanción apelada (histórica, en el incidente) de la
+        restricción actual de la sesión, que puede ser otra posterior:
+          * vigente: hay una restricción activa en ModerationStore;
+          * fecha_fin: su fin (None si no hay ninguna);
+          * es_la_apelada: es exactamente la del incidente apelado (misma
+            identidad que usa ``aprobar``: igualdad exacta de fecha_fin).
+        Devuelve None si la apelación no existe. No modifica nada.
+        """
+        with self._lock:
+            apelacion = self._actualizar(apelacion_id)
+            if apelacion is None:
+                return None
+            fecha_fin = self._moderation.obtener_restriccion(apelacion.session_id)
+            if fecha_fin is None:
+                return {"vigente": False, "fecha_fin": None, "es_la_apelada": False}
+            apelada = next(
+                (
+                    inc.fecha_fin_restriccion
+                    for inc in self._incidentes.historial(apelacion.session_id)
+                    if inc.id == apelacion.incidente_id
+                ),
+                None,
+            )
+            return {
+                "vigente": True,
+                "fecha_fin": fecha_fin,
+                "es_la_apelada": apelada is not None and apelada == fecha_fin,
+            }
+
     def listar_pendientes(self) -> list[Apelacion]:
         with self._lock:
             pendientes = [
@@ -249,6 +338,38 @@ class ApelacionesStore:
                 if a.estado == PENDIENTE
             ]
         return sorted(pendientes, key=lambda a: a.fecha_creacion)
+
+    def listar_resueltas(self, limite: int = MAX_RESUELTAS_LISTADO) -> list[Apelacion]:
+        """APROBADAS y RECHAZADAS (resueltas por un moderador), de la
+        resolución más reciente a la más antigua, como máximo ``limite``.
+        Las EXPIRADAS no se incluyen: vencieron sin decisión humana."""
+        limite = max(0, min(int(limite), MAX_RESUELTAS_LISTADO))
+        with self._lock:
+            resueltas = [
+                a
+                for a in (self._actualizar(i) for i in list(self._por_id))
+                if a.estado in (APROBADA, RECHAZADA)
+            ]
+        resueltas.sort(key=lambda a: (a.fecha_resolucion, a.fecha_creacion), reverse=True)
+        return resueltas[:limite]
+
+    def listar_historial(self, limite: int = MAX_RESUELTAS_LISTADO) -> list[Apelacion]:
+        """Historial terminal del moderador: APROBADAS, RECHAZADAS y EXPIRADAS
+        (todo lo que ya no está pendiente), de la más reciente a la más
+        antigua según fecha_resolucion (en una EXPIRADA, el momento en que se
+        registró la expiración), como máximo ``limite``. Las PENDIENTES no se
+        incluyen. Antes de filtrar se aplica la expiración perezosa, igual que
+        en listar_pendientes. No toca restricciones ni contadores.
+        Para solo decisiones humanas, ver listar_resueltas()."""
+        limite = max(0, min(int(limite), MAX_RESUELTAS_LISTADO))
+        with self._lock:
+            terminales = [
+                a
+                for a in (self._actualizar(i) for i in list(self._por_id))
+                if a.estado in ESTADOS_TERMINALES
+            ]
+        terminales.sort(key=lambda a: (a.fecha_resolucion, a.fecha_creacion), reverse=True)
+        return terminales[:limite]
 
     @staticmethod
     def _moderador_valido(moderador_id) -> str:
@@ -259,7 +380,22 @@ class ApelacionesStore:
             raise DecisionInvalidaError("Identificador de moderador inválido.")
         return moderador
 
-    def aprobar(self, apelacion_id, moderador_id) -> Apelacion:
+    @staticmethod
+    def _justificacion_valida(justificacion) -> str:
+        """Obligatoria: texto de 1 a 1000 caracteres tras strip (se guarda
+        normalizada). None, vacía o solo espacios se rechazan."""
+        if justificacion is None:
+            raise JustificacionInvalidaError("La justificación es obligatoria.")
+        if not isinstance(justificacion, str):
+            raise JustificacionInvalidaError("La justificación debe ser texto.")
+        texto = justificacion.strip()
+        if not texto or len(texto) > MAX_LONGITUD_JUSTIFICACION:
+            raise JustificacionInvalidaError(
+                f"La justificación debe tener entre 1 y {MAX_LONGITUD_JUSTIFICACION} caracteres."
+            )
+        return texto
+
+    def aprobar(self, apelacion_id, moderador_id, justificacion) -> Apelacion:
         """Aprueba una apelación PENDIENTE y levanta SU restricción.
 
         Si la restricción ya no es la apelada (venció, se levantó o fue
@@ -269,6 +405,7 @@ class ApelacionesStore:
         if not self._id_valido(apelacion_id):
             raise IdentificadorInvalidoError("Identificador inválido.")
         moderador = self._moderador_valido(moderador_id)
+        justificacion = self._justificacion_valida(justificacion)
 
         with self._lock:
             if apelacion_id not in self._por_id:
@@ -298,18 +435,14 @@ class ApelacionesStore:
                 estado=APROBADA,
                 fecha_resolucion=ahora,
                 moderador_id=moderador,
+                justificacion=justificacion,
             )
 
             # Paso crítico atómico: comparar y eliminar en ModerationStore.
             if not self._moderation.levantar_restriccion_si(
                 actual.session_id, fecha_fin
             ):
-                self._por_id[apelacion_id] = replace(
-                    actual,
-                    estado=EXPIRADA,
-                    fecha_resolucion=ahora,
-                    moderador_id=None,
-                )
+                self._expirar(actual, ahora)
                 raise ApelacionExpiradaError(
                     "La restricción ya no está vigente; la apelación expiró."
                 )
@@ -317,7 +450,7 @@ class ApelacionesStore:
             self._por_id[apelacion_id] = aprobada
             return aprobada
 
-    def resolver(self, apelacion_id, decision, moderador_id) -> Apelacion:
+    def resolver(self, apelacion_id, decision, moderador_id, justificacion) -> Apelacion:
         """Rechaza una apelación PENDIENTE. No toca restricciones.
 
         Solo admite RECHAZADA: toda aprobación debe pasar por aprobar().
@@ -327,6 +460,7 @@ class ApelacionesStore:
                 "resolver() solo admite RECHAZADA; use aprobar() para aprobar."
             )
         moderador = self._moderador_valido(moderador_id)
+        justificacion = self._justificacion_valida(justificacion)
 
         with self._lock:
             if apelacion_id not in self._por_id:
@@ -346,6 +480,7 @@ class ApelacionesStore:
                 estado=decision,
                 fecha_resolucion=datetime.now(timezone.utc),
                 moderador_id=moderador,
+                justificacion=justificacion,
             )
             self._por_id[apelacion_id] = resuelta
             return resuelta

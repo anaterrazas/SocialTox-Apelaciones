@@ -13,16 +13,17 @@ configuración del servidor, nunca de la petición.
 Análisis con el agente (Etapa 2D): POST/GET .../{apelacion_id}/analisis. El
 identificador de la apelación sale SOLO de la ruta; la API comprueba token,
 existencia (404) y estado PENDIENTE (409) antes de llamar al servicio del
-agente. El agente solo recomienda: aprobar/rechazar siguen siendo rutas
-distintas que solo ejecuta el moderador.
+agente. El agente solo recomienda: la decisión la toma el moderador en
+POST .../{apelacion_id}/resolucion (api.rutas_resolucion), con justificación
+obligatoria. Las antiguas .../aprobar y .../rechazar responden 410 Gone.
 """
 
 from __future__ import annotations
 
 import logging
-from typing import Optional
+from typing import Literal, Optional
 
-from fastapi import APIRouter, Depends, HTTPException, Request
+from fastapi import APIRouter, Depends, HTTPException, Query, Request
 from pydantic import BaseModel, Field
 
 from api.agente.agente_apelaciones import (
@@ -56,20 +57,20 @@ from api.servicio_agente import (
 )
 
 from api.apelaciones_store import (
+    EXPIRADA,
     PENDIENTE,
-    RECHAZADA,
     Apelacion,
     ApelacionDuplicadaError,
     ApelacionesStore,
-    ApelacionExpiradaError,
-    ApelacionNoEncontradaError,
-    ApelacionYaResueltaError,
-    DecisionInvalidaError,
     IdentificadorInvalidoError,
     LimiteApelacionesError,
     MotivoInvalidoError,
     RestriccionNoApelableError,
     apelaciones_store as _apelaciones_global,
+)
+from api.auditoria_apelaciones import (
+    RegistroAuditoria,
+    registro_auditoria as _registro_auditoria_global,
 )
 from api.auth_moderador import requerir_moderador
 from api.incidentes_store import (
@@ -91,6 +92,10 @@ def obtener_incidentes_store() -> IncidentesStore:
     return _incidentes_global
 
 
+def obtener_registro_auditoria() -> RegistroAuditoria:
+    return _registro_auditoria_global
+
+
 def obtener_servicio_agente() -> Optional[ServicioAgente]:
     """Servicio del agente instalado por api.main (None si no hay)."""
     return servicio_agente_global()
@@ -110,7 +115,20 @@ def _iso(fecha) -> Optional[str]:
 
 
 def _dto_usuario(a: Apelacion) -> dict:
-    """Vista para el usuario: sin session_id ni moderador_id."""
+    """Vista para el usuario: sin session_id ni moderador_id.
+
+    ``justificacion`` es el texto exacto que registró el moderador al aprobar
+    o rechazar; es None mientras está PENDIENTE y en las EXPIRADAS (vencieron
+    sin decisión humana). Nunca se inventa.
+
+    En una EXPIRADA, ``fecha_resolucion`` es cuándo el sistema registró la
+    expiración; ``fecha_expiracion`` es el momento real (fin de la sanción o
+    llegada de la que la reemplazó) y es None si no se conoce con certeza.
+    ``motivo_expiracion`` es un código (RESTRICCION_VENCIDA,
+    RESTRICCION_REEMPLAZADA o RESTRICCION_NO_VIGENTE). Ambos son None en
+    los demás estados.
+    """
+    expirada = a.estado == EXPIRADA
     return {
         "id": a.id,
         "incidente_id": a.incidente_id,
@@ -118,12 +136,16 @@ def _dto_usuario(a: Apelacion) -> dict:
         "estado": a.estado,
         "fecha_creacion": _iso(a.fecha_creacion),
         "fecha_resolucion": _iso(a.fecha_resolucion),
+        "justificacion": a.justificacion,
+        "motivo_expiracion": a.motivo_expiracion if expirada else None,
+        "fecha_expiracion": _iso(a.fecha_expiracion) if expirada else None,
     }
 
 
 def _dto_moderador(a: Apelacion) -> dict:
     datos = _dto_usuario(a)
-    datos["moderador_id"] = a.moderador_id
+    # Una EXPIRADA nunca se atribuye a un moderador.
+    datos["moderador_id"] = None if a.estado == EXPIRADA else a.moderador_id
     return datos
 
 
@@ -231,8 +253,19 @@ router_moderador = APIRouter(
 
 @router_moderador.get("")
 def listar_pendientes(
+    estado: Optional[Literal["resueltas", "historial"]] = Query(
+        None,
+        description="Sin valor: PENDIENTES. 'resueltas': solo decisiones humanas, "
+        "APROBADAS y RECHAZADAS (100 más recientes; sin EXPIRADAS). 'historial': "
+        "todas las que ya no están pendientes, APROBADAS, RECHAZADAS y EXPIRADAS "
+        "(100 más recientes).",
+    ),
     apelaciones: ApelacionesStore = Depends(obtener_apelaciones_store),
 ):
+    if estado == "resueltas":
+        return [_dto_moderador(a) for a in apelaciones.listar_resueltas()]
+    if estado == "historial":
+        return [_dto_moderador(a) for a in apelaciones.listar_historial()]
     return [_dto_moderador(a) for a in apelaciones.listar_pendientes()]
 
 
@@ -245,48 +278,47 @@ def detalle_apelacion(
     apelacion = apelaciones.obtener(apelacion_id)
     if apelacion is None:
         raise HTTPException(status_code=404, detail="Apelación no encontrada.")
+    restriccion = apelaciones.restriccion_actual(apelacion_id) or {
+        "vigente": False, "fecha_fin": None, "es_la_apelada": False,
+    }
     return {
         **_dto_moderador(apelacion),
         "incidente": _contexto_incidente(apelacion, incidentes),
+        # Estado ACTUAL de la sesión apelante (no el histórico del incidente):
+        # una restricción posterior aparece como vigente y no «la apelada».
+        "restriccion_actual": {
+            **restriccion,
+            "fecha_fin": _iso(restriccion["fecha_fin"]),
+        },
     }
 
 
-def _ejecutar_resolucion(operacion):
-    try:
-        return _dto_moderador(operacion())
-    except (ApelacionNoEncontradaError, IdentificadorInvalidoError):
-        raise HTTPException(status_code=404, detail="Apelación no encontrada.")
-    except ApelacionExpiradaError as error:
-        raise HTTPException(
-            status_code=409,
-            detail={"estado": "EXPIRADA", "mensaje": str(error)},
-        )
-    except ApelacionYaResueltaError as error:
-        raise HTTPException(status_code=409, detail=str(error))
-    except DecisionInvalidaError:
-        raise HTTPException(status_code=500, detail="Error de configuración.")
+# Retiradas en la Etapa 4F: resolvían sin justificación. Siguen registradas
+# (y protegidas: primero se autentica) solo para responder 410 Gone e indicar
+# la ruta vigente. No leen ni modifican ninguna apelación.
+RUTA_RESOLUCION = "POST /api/moderador/apelaciones/{apelacion_id}/resolucion"
 
 
-@router_moderador.post("/{apelacion_id}/aprobar")
-def aprobar_apelacion(
-    apelacion_id: str,
-    moderador_id: str = Depends(requerir_moderador),
-    apelaciones: ApelacionesStore = Depends(obtener_apelaciones_store),
-):
-    return _ejecutar_resolucion(
-        lambda: apelaciones.aprobar(apelacion_id, moderador_id)
+def _ruta_retirada() -> HTTPException:
+    return HTTPException(
+        status_code=410,
+        detail={
+            "mensaje": "Esta ruta se retiró: toda decisión exige una justificación. "
+            "Usa la ruta de resolución.",
+            "ruta_vigente": RUTA_RESOLUCION,
+            "campos": ["decision", "justificacion", "recomendacion_id"],
+        },
     )
 
 
-@router_moderador.post("/{apelacion_id}/rechazar")
-def rechazar_apelacion(
-    apelacion_id: str,
-    moderador_id: str = Depends(requerir_moderador),
-    apelaciones: ApelacionesStore = Depends(obtener_apelaciones_store),
-):
-    return _ejecutar_resolucion(
-        lambda: apelaciones.resolver(apelacion_id, RECHAZADA, moderador_id)
-    )
+@router_moderador.post("/{apelacion_id}/aprobar", deprecated=True, status_code=410)
+def aprobar_apelacion(apelacion_id: str):
+    raise _ruta_retirada()
+
+
+@router_moderador.post("/{apelacion_id}/rechazar", deprecated=True, status_code=410)
+def rechazar_apelacion(apelacion_id: str):
+    raise _ruta_retirada()
 
 
 # ------------------------------------------------------------------

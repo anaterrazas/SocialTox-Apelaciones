@@ -94,6 +94,39 @@ def obtener_moderador_id() -> Optional[str]:
 
 
 # ----------------------------------------------------------------------
+# Sesión de moderador desde el navegador (Etapa 4D)
+# ----------------------------------------------------------------------
+VAR_MODERATOR_PASSWORD = "SOCIALTOX_MODERATOR_PASSWORD"
+LONGITUD_MINIMA_PASSWORD = 16
+LONGITUD_MAXIMA_PASSWORD = 256
+
+# Orígenes del frontend autorizados (CORS y validación estricta de Origin en la
+# sesión de moderador). Lista cerrada: nunca se admite cualquier origen.
+ORIGENES_PERMITIDOS = (
+    "http://localhost:5173",
+    "http://127.0.0.1:5173",
+)
+
+
+def obtener_password_moderador() -> Optional[str]:
+    """Contraseña del formulario de acceso del moderador, o None (fallo cerrado).
+
+    Es una credencial DISTINTA del token Bearer y del secreto de sesión: si
+    coincide con cualquiera de ellos se rechaza, para que una filtración de
+    uno no entregue el otro.
+    """
+    valor = _leer(VAR_MODERATOR_PASSWORD)
+    if (
+        not LONGITUD_MINIMA_PASSWORD <= len(valor) <= LONGITUD_MAXIMA_PASSWORD
+        or _es_placeholder(valor)
+        or valor == _leer(VAR_MODERATOR_TOKEN)
+        or valor == _leer(VAR_SESSION_SECRET)
+    ):
+        return None
+    return valor
+
+
+# ----------------------------------------------------------------------
 # Proveedor LLM (Anthropic) — Etapa 2E. DESHABILITADO por defecto.
 # ----------------------------------------------------------------------
 VAR_ANTHROPIC_API_KEY = "ANTHROPIC_API_KEY"
@@ -112,6 +145,59 @@ VAR_ANTHROPIC_EFFORT = "SOCIALTOX_ANTHROPIC_EFFORT"
 MODELO_ANTHROPIC_DEFECTO = "claude-haiku-5-5"
 _PATRON_MODELO = re.compile(r"^[a-z0-9][a-z0-9._-]{2,63}$")
 LONGITUD_MINIMA_API_KEY = 20
+
+# Topes del proveedor real POR PROCESO (ControlProveedor), finitos y
+# coherentes con los demás límites; son una red de seguridad adicional, no
+# sustituyen a ninguno:
+#   * AnalisisStore ya limita los análisis a 2 por apelación, 3 por hora y
+#     10 por día. 10 análisis reales por proceso = el cupo diario: ningún uso
+#     normal de un día lo alcanza antes que el propio AnalisisStore.
+#   * Un análisis usa como máximo ConfigAgente.max_iteraciones = 6 solicitudes
+#     al modelo (el recordatorio único cabe dentro de esas iteraciones), así
+#     que 10 análisis × 6 = 60 solicitudes. El triaje real (desactivado por
+#     defecto) añadiría 1 solicitud por análisis con texto.
+#   * El presupuesto estimado (SOCIALTOX_ANTHROPIC_BUDGET_USD) sigue aparte.
+# Ambos se reinician solo al reiniciar el proceso y siguen siendo
+# configurables por entorno dentro de sus rangos (1–50 y 1–1000).
+MAX_ANALISIS_REALES_DEFECTO = 10
+MAX_SOLICITUDES_DEFECTO = 60
+
+
+# Cupos GLOBALES de análisis del agente (AnalisisStore, ventanas deslizantes
+# de 1 h y 24 h). Configurables para una demostración; por defecto, los mismos
+# 3 y 10 que AnalisisStore. El cupo de 2 análisis por apelación NO es
+# configurable.
+VAR_AGENTE_MAX_POR_HORA = "SOCIALTOX_AGENT_MAX_ANALYSES_PER_HOUR"
+VAR_AGENTE_MAX_POR_DIA = "SOCIALTOX_AGENT_MAX_ANALYSES_PER_DAY"
+MAX_ANALISIS_POR_HORA_DEFECTO = 3
+MAX_ANALISIS_POR_DIA_DEFECTO = 10
+RANGO_ANALISIS_POR_HORA = (1, 100)
+RANGO_ANALISIS_POR_DIA = (1, 500)
+
+
+@dataclass(frozen=True)
+class LimitesAnalisis:
+    """Cupos globales de análisis del agente (sin secretos)."""
+
+    max_por_hora: int
+    max_por_dia: int
+
+
+def cargar_limites_analisis() -> LimitesAnalisis:
+    """Lee y valida los cupos por hora y por día del agente.
+
+    Prioridad: variable del sistema > .env > valor por defecto (load_dotenv
+    con override=False). Un valor no entero o fuera de rango lanza
+    ConfiguracionError (el mensaje nombra la variable, no su valor).
+    """
+    return LimitesAnalisis(
+        max_por_hora=_entero_config(
+            VAR_AGENTE_MAX_POR_HORA, MAX_ANALISIS_POR_HORA_DEFECTO, *RANGO_ANALISIS_POR_HORA
+        ),
+        max_por_dia=_entero_config(
+            VAR_AGENTE_MAX_POR_DIA, MAX_ANALISIS_POR_DIA_DEFECTO, *RANGO_ANALISIS_POR_DIA
+        ),
+    )
 
 
 @dataclass(frozen=True)
@@ -188,8 +274,12 @@ def cargar_config_anthropic() -> ConfigAnthropic:
         max_tokens_salida=_entero_config(VAR_ANTHROPIC_MAX_OUTPUT, 1024, 64, 4096),
         max_tokens_entrada=_entero_config(VAR_ANTHROPIC_MAX_INPUT, 40000, 5000, 100000),
         timeout_segundos=timeout,
-        max_analisis_reales=_entero_config(VAR_ANTHROPIC_MAX_ANALYSES, 1, 1, 50),
-        max_solicitudes=_entero_config(VAR_ANTHROPIC_MAX_REQUESTS, 10, 1, 1000),
+        max_analisis_reales=_entero_config(
+            VAR_ANTHROPIC_MAX_ANALYSES, MAX_ANALISIS_REALES_DEFECTO, 1, 50
+        ),
+        max_solicitudes=_entero_config(
+            VAR_ANTHROPIC_MAX_REQUESTS, MAX_SOLICITUDES_DEFECTO, 1, 1000
+        ),
         presupuesto_usd=presupuesto,
         triaje_habilitado=texto_triaje == "true",
         esfuerzo=esfuerzo,

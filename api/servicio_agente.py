@@ -25,6 +25,7 @@ servicio queda NO disponible y la API responde 503 (fallo cerrado).
 from __future__ import annotations
 
 import hashlib
+import logging
 from typing import Callable, Optional
 
 from api.agente import (
@@ -36,10 +37,13 @@ from api.agente import (
     construir_fuente,
 )
 from api.analisis_store import AnalisisStore
+from api.config import ConfiguracionError, cargar_limites_analisis
 from api.apelaciones_store import Apelacion
 from api.incidentes_store import incidentes_store as _incidentes_global
 from api.limitador_frecuencia import LimitadorFrecuencia
 from api.moderation_store import moderation_store as _moderation_global
+
+logger = logging.getLogger(__name__)
 
 
 class AgenteNoDisponibleError(Exception):
@@ -85,6 +89,15 @@ class ServicioAgente:
         """Contadores del proveedor real (None si el cliente no los lleva)."""
         control = getattr(self._cliente, "control", None)
         return control.instantanea() if control is not None else None
+
+    def origen_modelo(self) -> dict:
+        """Proveedor y modelo del cliente, para la auditoría (sin secretos)."""
+        proveedor = getattr(self._cliente, "proveedor", None)
+        modelo = getattr(self._cliente, "modelo", None)
+        return {
+            "proveedor": proveedor if isinstance(proveedor, str) else None,
+            "modelo": modelo if isinstance(modelo, str) else None,
+        }
 
     @property
     def clasificador(self) -> Callable[[str], dict]:
@@ -174,10 +187,25 @@ def instalar_servicio_agente(
 ) -> ServicioAgente:
     """Crea el servicio con los stores globales y lo deja como compartido."""
     global _servicio
+    # Cupos globales por hora y por día desde la configuración (por defecto
+    # 3 y 10). Si son inválidos se avisa (sin el valor) y se usan los
+    # predeterminados de AnalisisStore: nunca se relaja un cupo por error.
+    # El cupo por apelación (2) no se toca.
+    try:
+        limites = cargar_limites_analisis()
+        analisis = AnalisisStore(
+            max_por_hora=limites.max_por_hora, max_por_dia=limites.max_por_dia
+        )
+    except ConfiguracionError as error:
+        logger.warning(
+            "Cupos de análisis del agente inválidos (%s): se usan los predeterminados.",
+            error,
+        )
+        analisis = AnalisisStore()
     _servicio = ServicioAgente(
         incidentes=_incidentes_global,
         moderacion=_moderation_global,
-        analisis=AnalisisStore(),
+        analisis=analisis,
         clasificador=clasificador,
         cliente=cliente,
     )

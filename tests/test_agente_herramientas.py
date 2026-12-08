@@ -492,7 +492,7 @@ class TestContenido(Base):
 
     def test_apelacion_resuelta_se_muestra_sin_moderador(self):
         a = self.apelar("s1")
-        self.ap.resolver(a.id, RECHAZADA, MODERADOR_ID)
+        self.ap.resolver(a.id, RECHAZADA, MODERADOR_ID, "Justificación de prueba.")
         resuelta = self.ap.obtener(a.id)
         d = self.salida(self.registro(resuelta), "obtener_apelacion")
         self.assertEqual(d["estado"], "RECHAZADA")
@@ -588,7 +588,7 @@ class TestSinSecretos(Base):
         with patch.dict(os.environ, entorno):
             sid = "sesion-secreta-0001"
             a = self.apelar(sid, comentario="texto normal")
-            self.ap.resolver(a.id, RECHAZADA, MODERADOR_ID)
+            self.ap.resolver(a.id, RECHAZADA, MODERADOR_ID, "Justificación de prueba.")
             resuelta = self.ap.obtener(a.id)
             incidente_id = self.inc.historial(sid)[0].id
             registro = self.registro(resuelta)
@@ -776,7 +776,7 @@ class TestSoloLectura(Base):
 
     def test_el_registro_no_expone_metodos_de_escritura(self):
         publicos = {n for n in dir(RegistroHerramientas) if not n.startswith("_")}
-        self.assertEqual(publicos, {"registrar", "nombres", "a_api", "ejecutar"})
+        self.assertEqual(publicos, {"registrar", "nombres", "a_api", "ejecutar", "ejecutar_detallado"})
         publicos_fuente = {n for n in dir(FuenteApelacion) if not n.startswith("_")}
         self.assertEqual(
             publicos_fuente,
@@ -785,10 +785,12 @@ class TestSoloLectura(Base):
                 "obtener_clasificacion_original", "obtener_historial_sesion",
                 "consultar_politica_sancion", "reevaluar_comentario",
                 "estado_clasificador",  # lo lee el agente; NO es una herramienta
+                "requisitos_investigacion",  # lo lee el agente; NO es una herramienta
             },
         )
         registro = self.registro(self.apelar("s2"))
         self.assertNotIn("estado_clasificador", registro)
+        self.assertNotIn("requisitos_investigacion", registro)
         self.assertEqual(sorted(registro.nombres()), NOMBRES)
 
     def test_sin_acceso_a_la_red(self):
