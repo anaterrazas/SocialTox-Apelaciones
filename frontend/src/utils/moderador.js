@@ -23,6 +23,9 @@ export const MAX_JUSTIFICACION = 1000 // igual que MAX_LONGITUD_JUSTIFICACION de
 export const DECISIONES = Object.freeze({ APROBADA: 'APROBADA', RECHAZADA: 'RECHAZADA' })
 // El agente puede necesitar varias llamadas al modelo; el resto usa 30 s.
 export const TIMEOUT_RECOMENDACION_MS = 120000
+// Texto inicial del análisis con texto libre (POST .../analisis, máx. 1000).
+export const TEXTO_ANALISIS_INICIAL = 'Revisa esta apelación y dame una recomendación, por favor'
+export const MAX_TEXTO_ANALISIS = 1000
 
 // Los 429 del moderador son límites (intentos, cuotas), nunca restricciones
 // de la sesión del usuario.
@@ -83,6 +86,20 @@ export function crearServicioModerador(solicitarAPI) {
           timeoutMs: TIMEOUT_RECOMENDACION_MS,
           headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify({ reanalizar: reanalizar === true }),
+        }),
+      )
+    },
+    // Análisis con texto libre (caso de uso 2): POST .../analisis. Con texto,
+    // el backend hace primero el triaje y solo analiza si decide ANALIZAR.
+    // No registra una recomendación ni modifica la apelación.
+    analizarConAgente(id, csrf, texto) {
+      return solicitarAPI(
+        ruta(id, 'analisis'),
+        conCsrf(csrf, {
+          method: 'POST',
+          timeoutMs: TIMEOUT_RECOMENDACION_MS,
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ texto: String(texto ?? ''), reanalizar: false }),
         }),
       )
     },

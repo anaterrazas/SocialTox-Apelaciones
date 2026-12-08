@@ -17,6 +17,7 @@ import { crearSolicitarAPI } from '../src/utils/clienteApi.js'
 import {
   MAX_JUSTIFICACION,
   MENSAJE_BACKEND_DESACTUALIZADO,
+  TEXTO_ANALISIS_INICIAL,
   esRutaInexistente,
   mensajeErrorAuditoria,
   mensajeErrorRecomendacion,
@@ -67,6 +68,32 @@ function recomendacion(extra = {}) {
   }
 }
 
+// Respuesta real de POST .../analisis con texto y triaje ANALIZAR
+// (api/rutas_apelaciones.py: accion, desde_cache y _dto_analisis).
+function analisisConTriaje() {
+  return {
+    accion: 'ANALIZAR',
+    desde_cache: false,
+    analisis: {
+      estado: 'COMPLETADO', intento: 1, es_reanalisis: false,
+      fecha_inicio: '2026-12-06T10:10:00+00:00', fecha_fin: '2026-12-06T10:10:05+00:00',
+      duracion_segundos: 5, codigo_error: null,
+      resultado: {
+        recomendacion: 'RECHAZAR',
+        fundamentos: 'El motivo sostiene que no es un insulto; el comentario contiene un calificativo despectivo.',
+        evidencias: [], evidencias_omitidas: 0, limitaciones: [],
+        metadatos: {
+          ruta: { accion: 'ANALIZAR', triaje_con_modelo: true },
+          traza_herramientas: [
+            { iteracion: 1, herramienta: 'obtener_apelacion', error: false, observacion: 'obs_1', codigo_error: null },
+            { iteracion: 1, herramienta: 'reevaluar_comentario', error: false, observacion: 'obs_2', codigo_error: null },
+          ],
+        },
+      },
+    },
+  }
+}
+
 const json = (status, cuerpo, cabeceras = {}) =>
   new Response(JSON.stringify(cuerpo), { status, headers: cabeceras })
 
@@ -76,6 +103,7 @@ function backend() {
     apelacion: { ...APELACION },
     recomendacion: null, // la registrada (GET); null -> 404
     respuestaRecomendacion: () => json(200, recomendacion()),
+    respuestaAnalisis: () => json(200, analisisConTriaje()), // POST .../analisis
     respuestaResolucion: null, // sobrescribe POST .../resolucion
     decisiones: [],
     retenerResolucion: null, // promesa para simular una solicitud lenta
@@ -95,6 +123,7 @@ function backend() {
       const r = estado.respuestaRecomendacion(o)
       return r
     }],
+    ['POST', /\/analisis$/, (o) => estado.respuestaAnalisis(o)],
     ['POST', /\/resolucion$/, async (o) => {
       if (estado.retenerResolucion) await estado.retenerResolucion
       if (estado.respuestaResolucion) return estado.respuestaResolucion(o)
@@ -676,4 +705,68 @@ test('CSS: los elementos de la rejilla no desbordan su columna y la fila puede p
   assert.match(code, /\.pendiente\[data-v-prueba\] \.decision-badge \{[^}]*margin-bottom: 0/)
   const html = await renderizar('ListaPendientes', { apelaciones: [{ ...APELACION }], cargadas: true })
   assert.match(html, /class="pendiente"[^>]*data-v-[a-z0-9]+[^>]*>[\s\S]*class="decision-badge/)
+})
+
+// ================================================================== Caso de uso 2
+const analisisPosts = (llamadas) => llamadas.filter((l) => l.metodo === 'POST' && l.ruta.endsWith('/analisis'))
+
+test('caso 2: «Analizar con el agente» llama a /analisis con el id completo, el texto y reanalizar=false', async () => {
+  const { m, r, llamadas } = await montar()
+  assert.equal(r.textoAnalisis.value, TEXTO_ANALISIS_INICIAL)
+  assert.equal(await r.analizarConAgente(), true)
+  const posts = analisisPosts(llamadas)
+  assert.equal(posts.length, 1)
+  assert.equal(posts[0].ruta, `${BASE}/${ID}/analisis`) // UUID completo, no el id corto
+  assert.equal(posts[0].opciones.headers['X-CSRF-Token'], CSRF)
+  assert.deepEqual(cuerpoDe(posts[0]), { texto: TEXTO_ANALISIS_INICIAL, reanalizar: false })
+  assert.equal(r.analisisAgente.value.accion, 'ANALIZAR')
+  assert.equal(r.errorAnalisis.value, '')
+  assert.equal(r.cargandoAnalisis.value, false)
+  // No toca la recomendación ni decide nada.
+  assert.equal(r.recomendacion.value, null)
+  assert.equal(llamadas.some((l) => l.metodo === 'POST' && l.ruta.endsWith('/recomendacion')), false)
+  assert.equal(resoluciones(llamadas).length, 0)
+  assert.equal(m.detalle.value.estado, 'PENDIENTE')
+})
+
+test('caso 2: se envía el texto editado y una respuesta sin análisis (triaje) se muestra tal cual', async () => {
+  const { r, estado, llamadas } = await montar()
+  estado.respuestaAnalisis = () => json(200, { accion: 'FUERA_DE_ALCANCE', mensaje: 'Fuera de alcance.' })
+  r.textoAnalisis.value = 'Dame una receta'
+  assert.equal(await r.analizarConAgente(), true)
+  assert.equal(cuerpoDe(analisisPosts(llamadas)[0]).texto, 'Dame una receta')
+  const html = await renderizar('AnalisisAgente', { analisis: r.analisisAgente.value, puedeAnalizar: true })
+  assert.ok(html.includes('FUERA_DE_ALCANCE') && html.includes('Fuera de alcance.'))
+  assert.equal(html.includes('Traza de herramientas'), false)
+})
+
+test('caso 2: un error (triaje real deshabilitado) se muestra y el botón de recomendación sigue funcionando', async () => {
+  const { r, estado } = await montar()
+  estado.respuestaAnalisis = () =>
+    json(503, { detail: { codigo_error: 'TRIAJE_REAL_DESHABILITADO', mensaje: 'x' } })
+  assert.equal(await r.analizarConAgente(), false)
+  assert.match(r.errorAnalisis.value, /TRIAJE_REAL_DESHABILITADO/)
+  assert.equal(r.analisisAgente.value, null)
+  assert.equal(r.errorRecomendacion.value, '') // errores independientes
+  assert.equal(await r.solicitarRecomendacion(), true)
+  assert.equal(r.recomendacion.value.recomendacion_id, 'rec-1111')
+})
+
+test('caso 2: el componente muestra campo, botón, acción del triaje, ruta y traza de herramientas', async () => {
+  const inicial = await renderizar('AnalisisAgente', { modelValue: TEXTO_ANALISIS_INICIAL, puedeAnalizar: true })
+  assert.ok(inicial.includes('Analizar con el agente'))
+  assert.ok(inicial.includes(TEXTO_ANALISIS_INICIAL))
+  const html = await renderizar('AnalisisAgente', {
+    modelValue: TEXTO_ANALISIS_INICIAL, analisis: analisisConTriaje(), puedeAnalizar: true,
+  })
+  for (const texto of [
+    'Acción del triaje', 'ANALIZAR', 'Rechazar la apelación', 'triaje con modelo: sí',
+    'Inferencia del modelo · no verificada', 'Traza de herramientas',
+    '1 · obtener_apelacion', '1 · reevaluar_comentario',
+  ]) {
+    assert.ok(html.includes(texto), texto)
+  }
+  // Sin apelación pendiente no se ofrece el botón.
+  const resuelta = await renderizar('AnalisisAgente', { modelValue: 'x', puedeAnalizar: false })
+  assert.equal(resuelta.includes('Analizar con el agente'), false)
 })
