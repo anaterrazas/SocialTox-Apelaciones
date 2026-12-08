@@ -2,6 +2,7 @@
 // "Revisión de apelaciones": login del moderador y panel de solo lectura.
 // Sin sesión válida solo se muestra el formulario; no se pide ningún dato.
 import { computed, onMounted, onUnmounted } from 'vue'
+import AnalisisAgente from './AnalisisAgente.vue'
 import AuditoriaApelacion from './AuditoriaApelacion.vue'
 import DetalleApelacionModerador from './DetalleApelacionModerador.vue'
 import FormularioResolucion from './FormularioResolucion.vue'
@@ -112,6 +113,15 @@ onUnmounted(() => clearInterval(intervalo))
               :sin-recomendacion="r.sinRecomendacion.value"
               :puede-solicitar="pendiente && !r.resultado.value"
               @solicitar="r.solicitarRecomendacion()"
+            />
+            <AnalisisAgente
+              v-if="pendiente || r.analisisAgente.value"
+              v-model="r.textoAnalisis.value"
+              :analisis="r.analisisAgente.value"
+              :cargando="r.cargandoAnalisis.value"
+              :error="r.errorAnalisis.value"
+              :puede-analizar="pendiente && !r.resultado.value"
+              @analizar="r.analizarConAgente()"
             />
             <FormularioResolucion
               v-if="pendiente || r.resultado.value || r.errorResolucion.value"

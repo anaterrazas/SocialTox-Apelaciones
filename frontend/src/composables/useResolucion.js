@@ -13,6 +13,7 @@
 import { computed, ref } from 'vue'
 import {
   DECISIONES,
+  TEXTO_ANALISIS_INICIAL,
   esRutaInexistente,
   esSesionInvalida,
   estadoNoPendiente,
@@ -36,6 +37,12 @@ export function useResolucion({
   const cargandoRecomendacion = ref(false)
   const errorRecomendacion = ref('')
   const sinRecomendacion = ref(false) // consultada: aún no hay ninguna
+
+  // Análisis con texto libre (POST .../analisis)
+  const textoAnalisis = ref(TEXTO_ANALISIS_INICIAL)
+  const analisisAgente = ref(null) // respuesta tal cual de la API
+  const cargandoAnalisis = ref(false)
+  const errorAnalisis = ref('')
 
   // Justificación y decisión humana
   const justificacion = ref('')
@@ -61,6 +68,10 @@ export function useResolucion({
     cargandoRecomendacion.value = false
     errorRecomendacion.value = ''
     sinRecomendacion.value = false
+    textoAnalisis.value = TEXTO_ANALISIS_INICIAL
+    analisisAgente.value = null
+    cargandoAnalisis.value = false
+    errorAnalisis.value = ''
     justificacion.value = ''
     enviando.value = false
     decisionEnCurso.value = null
@@ -114,6 +125,30 @@ export function useResolucion({
       return false
     } finally {
       if (g === generacion) cargandoRecomendacion.value = false
+    }
+  }
+
+  // Caso de uso 2: análisis con texto libre (triaje y, si procede, ReAct).
+  // Independiente de la recomendación: no la registra ni la reemplaza.
+  async function analizarConAgente() {
+    const id = apelacionId.value
+    if (!id || cargandoAnalisis.value) return false
+    const g = generacion
+    cargandoAnalisis.value = true
+    errorAnalisis.value = ''
+    analisisAgente.value = null
+    try {
+      const datos = await protegida((t) => servicio.analizarConAgente(id, t, textoAnalisis.value))
+      if (!vigente(g, id)) return false
+      analisisAgente.value = datos
+      return true
+    } catch (err) {
+      if (!vigente(g, id) || sesionPerdida(err)) return false
+      errorAnalisis.value = mensajeErrorRecomendacion(err)
+      if (estadoNoPendiente(err)) await alNoPendiente(id)
+      return false
+    } finally {
+      if (g === generacion) cargandoAnalisis.value = false
     }
   }
 
@@ -196,6 +231,11 @@ export function useResolucion({
     cargandoRecomendacion,
     errorRecomendacion,
     sinRecomendacion,
+    textoAnalisis,
+    analisisAgente,
+    cargandoAnalisis,
+    errorAnalisis,
+    analizarConAgente,
     justificacion,
     validacion,
     enviando,

@@ -10,6 +10,23 @@ from __future__ import annotations
 
 import re
 
+# Ejemplo de ESTILO para "fundamentos" (sin datos de ningún caso real). Está
+# redactado para superar intacto el filtro de tecnicismos que el servidor
+# aplica al borrador de justificación (sin cifras ni términos técnicos).
+EJEMPLO_FUNDAMENTOS = (
+    "El motivo de la apelación sostiene que el comentario no constituye un "
+    "insulto. Sin embargo, el comentario contiene un calificativo despectivo "
+    "dirigido directamente a otra persona. Esto podría respaldar que se "
+    "mantenga la restricción, aunque por sí solo no demuestra que la sanción "
+    "sea adecuada."
+)
+
+# Expresiones vagas que el modelo no debe usar para comparar motivo y comentario.
+EXPRESIONES_VAGAS = (
+    "no coincide con el texto registrado",
+    "no se corresponde con el comentario",
+)
+
 PROMPT_SISTEMA = """\
 Eres un asistente de apoyo para moderadores de SocialTOX. Analizas UNA \
 apelación de un usuario que fue restringido por un clasificador automático \
@@ -63,6 +80,16 @@ hay truncamiento relevante), recomienda INSUFICIENTE y explica qué falta.
 herramientas. Señala incertidumbres y datos no disponibles en "limitaciones".
 - Considera el motivo del usuario, el comentario original, la categoría y las probabilidades, el margen, el tipo y número de infracción y el historial. Una probabilidad del clasificador NO es una prueba definitiva: un margen bajo indica duda razonable.
 - Distingue lo que es evidencia (valores leídos en las herramientas, citados en "evidencias"), lo que es inferencia tuya (en "fundamentos") y lo que no se puede verificar (en "limitaciones"). Si la evidencia no basta, no inventes una decisión: recomienda INSUFICIENTE.
+- Que la categoría reevaluada coincida con la original, o que la sanción sea \
+coherente con la política, NO demuestra por sí solo que la sanción sea justa \
+o correcta: la reevaluación repite el mismo clasificador. No lo afirmes.
+- Distingue la clasificación automática (lo que devolvió el clasificador) de \
+tu propia interpretación del comentario. Indica en "limitaciones" que la \
+clasificación es automática y puede equivocarse, y cualquier incertidumbre \
+relevante (por ejemplo, un margen bajo o evidencia escasa).
+- Compara el motivo de la apelación con el comentario original cuando ambos \
+estén disponibles. Si falta alguno o no permite una comparación clara, dilo \
+en "limitaciones" en lugar de inventar una explicación.
 
 FORMATO DE LA RESPUESTA FINAL
 - Cuando termines de consultar, responde SOLO con un objeto JSON (sin \
@@ -96,6 +123,22 @@ anteriores ni detalles internos de la política de sanciones; NO menciones \
 identificadores ni observaciones (obs_N). No inventes hechos ni presentes \
 inferencias como hechos comprobados. Los datos técnicos van solo en \
 "evidencias" y "limitaciones".
+- Estructura de "fundamentos" (máximo 400 caracteres en total):
+  1) Qué sostiene el motivo de la apelación, parafraseado con neutralidad \
+("El motivo de la apelación sostiene que...").
+  2) Qué aspecto concreto del comentario se relaciona con ese motivo, \
+descrito con claridad (por ejemplo, si contiene una expresión despectiva, \
+a quién va dirigida o si parece una cita o una broma). Describe lo que el \
+texto dice; no atribuyas intenciones, sentimientos ni motivos al usuario.
+  3) Una conclusión prudente ("podría respaldar", "no permite asegurar"), \
+coherente con la recomendación, sin presentarla como un hecho comprobado.
+- Evita expresiones vagas como "no coincide con el texto registrado" o "no \
+se corresponde con el comentario": explica en qué consiste la diferencia o \
+la relación.
+- Ejemplo de estilo (no copies su contenido, adapta la explicación al caso): \
+"""
+PROMPT_SISTEMA += f'"{EJEMPLO_FUNDAMENTOS}"\n'
+PROMPT_SISTEMA += """\
 - No incluyas tu razonamiento interno ni campos adicionales.
 """
 

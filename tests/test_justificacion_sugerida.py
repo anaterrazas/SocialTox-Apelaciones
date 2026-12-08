@@ -9,7 +9,7 @@ import re
 import unittest
 
 from api.agente.cliente_llm import respuesta_final
-from api.agente.prompts import PROMPT_SISTEMA
+from api.agente.prompts import EJEMPLO_FUNDAMENTOS, EXPRESIONES_VAGAS, PROMPT_SISTEMA
 from api.auditoria_apelaciones import (
     MAX_SUGERENCIA_CARACTERES,
     MAX_SUGERENCIA_FRASES,
@@ -128,6 +128,89 @@ class TestPrompt(unittest.TestCase):
             "no incluyas tu razonamiento interno",
         ):
             self.assertIn(frase.casefold(), p, frase)
+
+    def test_el_prompt_pide_comparar_motivo_y_comentario_con_prudencia(self):
+        p = PROMPT_SISTEMA.casefold()
+        for frase in (
+            "compara el motivo de la apelación con el comentario original",
+            "qué aspecto concreto del comentario se relaciona con ese motivo",
+            "no atribuyas intenciones",
+            "distingue la clasificación automática",
+            "de tu propia interpretación del comentario",
+            "la clasificación es automática y puede equivocarse",
+            "no demuestra por sí solo que la sanción sea justa",
+            "en lugar de inventar una explicación",
+            "sin presentarla como un hecho comprobado",
+        ):
+            self.assertIn(frase.casefold(), p, frase)
+        # Las expresiones vagas aparecen solo dentro de la instrucción que las prohíbe.
+        regla = p[p.index("evita expresiones vagas"):]
+        regla = regla[:regla.index("\n- ")]
+        for vaga in EXPRESIONES_VAGAS:
+            self.assertEqual(p.count(vaga), 1, vaga)
+            self.assertIn(vaga, regla)
+
+    def test_el_prompt_mantiene_etiquetas_y_separacion_de_la_evidencia(self):
+        for frase in ('"evidencias"', '"fundamentos"', '"limitaciones"',
+                      "APROBAR", "RECHAZAR", "INSUFICIENTE",
+                      "Antes de recomendar APROBAR o RECHAZAR DEBES consultar"):
+            self.assertIn(frase, PROMPT_SISTEMA)
+
+    def test_el_ejemplo_de_estilo_esta_en_el_prompt_y_no_trae_datos_de_un_caso(self):
+        self.assertIn(EJEMPLO_FUNDAMENTOS, PROMPT_SISTEMA)
+        self.assertNotIn("estúpida", EJEMPLO_FUNDAMENTOS.casefold())
+        self.assertNotRegex(EJEMPLO_FUNDAMENTOS, r"\d")
+
+    def test_el_ejemplo_supera_intacto_el_filtro_del_servidor(self):
+        # Si el estilo pedido fuese "técnico", el filtro lo descartaría y el
+        # moderador solo vería el borrador genérico.
+        for decision in ("APROBAR", "RECHAZAR"):
+            self.assertEqual(redactar_justificacion_sugerida(EJEMPLO_FUNDAMENTOS, decision),
+                             EJEMPLO_FUNDAMENTOS)
+        self.assertLessEqual(len(EJEMPLO_FUNDAMENTOS), MAX_SUGERENCIA_CARACTERES)
+        self.assertIsNone(TECNICO.search(EJEMPLO_FUNDAMENTOS))
+
+    def test_el_ejemplo_es_explicativo_prudente_y_sin_afirmaciones_no_respaldadas(self):
+        e = EJEMPLO_FUNDAMENTOS.casefold()
+        for vaga in EXPRESIONES_VAGAS:
+            self.assertNotIn(vaga, e)
+        self.assertIn("el motivo de la apelación sostiene", e)  # parafrasea el motivo
+        self.assertIn("el comentario contiene", e)  # aspecto concreto del texto
+        self.assertIn("podría", e)  # conclusión prudente
+        self.assertIn("no demuestra que la sanción sea adecuada", e)
+        for afirmacion in ("es justa", "es correcta", "fue justa", "quería", "pretendía",
+                           "su intención", "está claro", "sin duda"):
+            self.assertNotIn(afirmacion, e)
+
+
+class TestRutaRedaccionExplicativa(Base):
+    def test_una_explicacion_comparativa_llega_intacta_como_borrador(self):
+        a, res = self.crear()
+        cat = res["categoria_predicha"]
+        limitaciones = [
+            "La clasificación es automática y puede equivocarse; la reevaluación "
+            "repite el mismo clasificador y no es evidencia independiente.",
+            "El margen es bajo: hay duda razonable sobre la categoría.",
+        ]
+        self.montar([turno_completo(), respuesta_final({
+            "recomendacion": "RECHAZAR",
+            "fundamentos": EJEMPLO_FUNDAMENTOS,
+            "evidencias": [ev("obs_2", "categoria", cat), ev("obs_3", "categoria_reevaluada", cat)],
+            "limitaciones": limitaciones,
+        })])
+        r = self.recomendar(a.id)
+        self.assertEqual(r.status_code, 200, r.text)
+        d = r.json()
+        self.assertEqual(d["justificacion_sugerida"], EJEMPLO_FUNDAMENTOS)
+        # La distinción clasificación/interpretación queda visible para el moderador.
+        self.assertEqual(d["limitaciones"], limitaciones)
+        self.assertEqual(d["suficiencia"], "LIMITADA")
+        self.assertEqual(d["naturaleza"]["justificacion_sugerida"],
+                         "Inferencia del modelo; no verificada.")
+        # Orientativa: no cambia la decisión ni resuelve la apelación.
+        self.assertEqual(d["decision_sugerida"], "RECHAZAR")
+        self.assertTrue(d["requiere_decision_humana"])
+        self.assertEqual(self.ap.obtener(a.id).estado, "PENDIENTE")
 
 
 class TestRuta(Base):
